@@ -492,7 +492,9 @@ class StudyViewModel(
             subject = subject,
             triggerAtMillis = triggerAt,
         )
-        _actionStatus.value = "Task saved & scheduled successfully!"
+        _actionStatus.value =
+            if (examId.startsWith("exam_")) "Task saved on this device!"
+            else "Task saved & synced to cloud!"
       }
       result.onFailure { err ->
         _actionStatus.value = "Could not save task: ${err.localizedMessage}"
@@ -534,41 +536,49 @@ class StudyViewModel(
   }
 
   fun toggleBlockedPackage(packageName: String) {
-    val profile = (profileState.value as? UiState.Success)?.data ?: return
-    val current = profile.blockedPackages.toMutableList()
+    val profile = (profileState.value as? UiState.Success)?.data
+    val basePackages = profile?.blockedPackages ?: shieldRuntimeState.value.blockedPackages.toList()
+    val current = basePackages.toMutableList()
     if (packageName in current) {
       current.remove(packageName)
     } else {
       current.add(packageName)
     }
-    saveProfilePreferences(
-        displayName = profile.displayName,
-        avatarPreset = profile.avatarPreset,
-        weeklyGoalMinutes = profile.weeklyGoalMinutes,
-        pomodoroFocusMinutes = profile.pomodoroFocusMinutes,
-        pomodoroBreakMinutes = profile.pomodoroBreakMinutes,
-        blockedPackages = current,
-        shareOnLeaderboard = profile.shareOnLeaderboard,
-    )
+    viewModelScope.launch { prefsStore.setBlockedPackages(current.toSet()) }
+    if (profile != null) {
+      saveProfilePreferences(
+          displayName = profile.displayName,
+          avatarPreset = profile.avatarPreset,
+          weeklyGoalMinutes = profile.weeklyGoalMinutes,
+          pomodoroFocusMinutes = profile.pomodoroFocusMinutes,
+          pomodoroBreakMinutes = profile.pomodoroBreakMinutes,
+          blockedPackages = current,
+          shareOnLeaderboard = profile.shareOnLeaderboard,
+      )
+    }
   }
 
   fun addCustomBlockedPackage(packageName: String) {
     val clean = packageName.trim()
     if (clean.isBlank() || !clean.contains('.')) {
-      _actionStatus.value = "Enter a valid Android package ID (e.g., com.instagram.android)"
+      _actionStatus.value = "Enter a valid Android package ID (e.g., com.android.chrome)"
       return
     }
-    val profile = (profileState.value as? UiState.Success)?.data ?: return
-    val updated = (profile.blockedPackages + clean).distinct().take(30)
-    saveProfilePreferences(
-        displayName = profile.displayName,
-        avatarPreset = profile.avatarPreset,
-        weeklyGoalMinutes = profile.weeklyGoalMinutes,
-        pomodoroFocusMinutes = profile.pomodoroFocusMinutes,
-        pomodoroBreakMinutes = profile.pomodoroBreakMinutes,
-        blockedPackages = updated,
-        shareOnLeaderboard = profile.shareOnLeaderboard,
-    )
+    val profile = (profileState.value as? UiState.Success)?.data
+    val basePackages = profile?.blockedPackages ?: shieldRuntimeState.value.blockedPackages.toList()
+    val updated = (basePackages + clean).distinct().take(30)
+    viewModelScope.launch { prefsStore.setBlockedPackages(updated.toSet()) }
+    if (profile != null) {
+      saveProfilePreferences(
+          displayName = profile.displayName,
+          avatarPreset = profile.avatarPreset,
+          weeklyGoalMinutes = profile.weeklyGoalMinutes,
+          pomodoroFocusMinutes = profile.pomodoroFocusMinutes,
+          pomodoroBreakMinutes = profile.pomodoroBreakMinutes,
+          blockedPackages = updated,
+          shareOnLeaderboard = profile.shareOnLeaderboard,
+      )
+    }
     _actionStatus.value = "Added $clean to Distraction Shield."
   }
 

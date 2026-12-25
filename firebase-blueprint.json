@@ -13,6 +13,22 @@
           "type": "string",
           "description": "Public display name shown on profile and leaderboard."
         },
+        "firstName": {
+          "type": "string",
+          "description": "Optional student first name from onboarding."
+        },
+        "lastName": {
+          "type": "string",
+          "description": "Optional student last name from onboarding."
+        },
+        "dateOfBirth": {
+          "type": "string",
+          "description": "Optional student date of birth."
+        },
+        "studentClass": {
+          "type": "string",
+          "description": "Optional student class or exam goal (e.g. JEE Aspirant, NEET Aspirant)."
+        },
         "avatarPreset": {
           "type": "string",
           "description": "Selected avatar style key."
@@ -210,6 +226,18 @@
         "subject": {
           "type": "string",
           "description": "Course or subject name."
+        },
+        "chapter": {
+          "type": "string",
+          "description": "Optional chapter or module name."
+        },
+        "lectureName": {
+          "type": "string",
+          "description": "Optional lecture number or name."
+        },
+        "lectureUrl": {
+          "type": "string",
+          "description": "Optional direct YouTube or web lecture URL."
         },
         "examDateMillis": {
           "type": "integer",

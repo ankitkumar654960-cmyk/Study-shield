@@ -21,7 +21,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
@@ -59,12 +62,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.example.data.model.ExamReminder
 import com.example.notifications.StudyNotificationHelper
 import com.example.ui.components.InAppStudyBrowserDialog
 import com.example.ui.viewmodel.UiState
+import com.example.util.StudyUrlUtils
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -322,7 +327,7 @@ private fun ExamCard(
           if (exam.lectureUrl.isNotBlank()) {
             TextButton(
                 onClick = { onOpenUrl(exam.lectureUrl, exam.title) },
-                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.testTag("open_task_link_button"),
             ) {
               Icon(Icons.Filled.Language, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(modifier = Modifier.width(4.dp))
@@ -378,6 +383,7 @@ private fun AddTaskDialog(
   var chapter by remember { mutableStateOf("") }
   var lectureName by remember { mutableStateOf("") }
   var lectureUrl by remember { mutableStateOf("") }
+  var urlError by remember { mutableStateOf<String?>(null) }
   var targetHoursSlider by remember { mutableFloatStateOf(10f) }
 
   val subjects = listOf("Physics", "Mathematics", "Chemistry", "Biology", "Computer Science", "Literature")
@@ -386,7 +392,10 @@ private fun AddTaskDialog(
       onDismissRequest = onDismiss,
       title = { Text("Add task + optional lecture link") },
       text = {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
           OutlinedTextField(
               value = title,
               onValueChange = { title = it },
@@ -416,7 +425,7 @@ private fun AddTaskDialog(
               label = { Text("Chapter") },
               placeholder = { Text("e.g. Motion in a Straight Line") },
               singleLine = true,
-              modifier = Modifier.fillMaxWidth(),
+              modifier = Modifier.fillMaxWidth().testTag("task_chapter_input"),
           )
 
           OutlinedTextField(
@@ -425,16 +434,23 @@ private fun AddTaskDialog(
               label = { Text("Lecture number / name") },
               placeholder = { Text("e.g. Lecture 04") },
               singleLine = true,
-              modifier = Modifier.fillMaxWidth(),
+              modifier = Modifier.fillMaxWidth().testTag("task_lecture_input"),
           )
 
           OutlinedTextField(
               value = lectureUrl,
-              onValueChange = { lectureUrl = it },
+              onValueChange = {
+                lectureUrl = it
+                urlError = null
+              },
               label = { Text("Direct lecture URL (optional)") },
-              placeholder = { Text("https://youtube.com/... or https://...") },
+              placeholder = { Text("https://youtube.com/... or youtu.be/...") },
               singleLine = true,
-              modifier = Modifier.fillMaxWidth(),
+              isError = urlError != null,
+              supportingText =
+                  urlError?.let { msg -> { Text(msg, color = MaterialTheme.colorScheme.error) } },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+              modifier = Modifier.fillMaxWidth().testTag("task_url_input"),
           )
 
           Column {
@@ -453,12 +469,18 @@ private fun AddTaskDialog(
       confirmButton = {
         Button(
             onClick = {
+              val trimmedUrl = lectureUrl.trim()
+              if (!StudyUrlUtils.isValidOptionalUrl(trimmedUrl)) {
+                urlError = "Enter a valid link (e.g. https://youtube.com/...)"
+                return@Button
+              }
+              val normalizedUrl = StudyUrlUtils.normalizeUrl(trimmedUrl)
               onSave(
-                  title.ifBlank { "Watch Lecture" },
+                  title.trim().ifBlank { "Watch Lecture" },
                   selectedSubject,
-                  chapter.ifBlank { "General Chapter" },
-                  lectureName.ifBlank { "Lecture 01" },
-                  lectureUrl.trim(),
+                  chapter.trim().ifBlank { "General Chapter" },
+                  lectureName.trim().ifBlank { "Lecture 01" },
+                  normalizedUrl,
                   14,
                   targetHoursSlider.toLong(),
                   120L,

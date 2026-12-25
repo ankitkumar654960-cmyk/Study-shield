@@ -9,12 +9,16 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.ExamReminder
 import com.example.data.model.UserProfile
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val Context.studyShieldDataStore: DataStore<Preferences> by
     preferencesDataStore(name = "study_shield_prefs")
@@ -144,8 +148,153 @@ class LocalPrefsStore(private val context: Context) {
   val isGuestMode: Flow<Boolean> =
       dataStore.data.map { prefs -> prefs[KEY_GUEST_MODE] ?: false }
 
+  val isGuestModeOrNull: Flow<Boolean?> =
+      dataStore.data.map { prefs -> prefs[KEY_GUEST_MODE] ?: false }
+
+  val savedSessionEmail: Flow<String?> =
+      dataStore.data.map { prefs -> prefs[KEY_SAVED_SESSION_EMAIL] }
+
+  val savedSessionName: Flow<String?> =
+      dataStore.data.map { prefs -> prefs[KEY_SAVED_SESSION_NAME] }
+
   suspend fun setGuestMode(guest: Boolean) {
-    dataStore.edit { prefs -> prefs[KEY_GUEST_MODE] = guest }
+    dataStore.edit { prefs ->
+      prefs[KEY_GUEST_MODE] = guest
+      if (!guest) {
+        prefs.remove(KEY_SAVED_SESSION_EMAIL)
+        prefs.remove(KEY_SAVED_SESSION_NAME)
+      }
+    }
+  }
+
+  suspend fun saveLocalSession(email: String, displayName: String) {
+    dataStore.edit { prefs ->
+      prefs[KEY_GUEST_MODE] = true
+      if (email.isNotBlank()) prefs[KEY_SAVED_SESSION_EMAIL] = email.trim()
+      if (displayName.isNotBlank()) prefs[KEY_SAVED_SESSION_NAME] = displayName.trim()
+    }
+  }
+
+  suspend fun loadLocalProfile(): UserProfile? {
+    val raw = dataStore.data.first()[KEY_LOCAL_PROFILE_JSON].orEmpty()
+    if (raw.isBlank()) return null
+    return try {
+      val obj = JSONObject(raw)
+      val pkgArray = obj.optJSONArray("blockedPackages")
+      val pkgs =
+          if (pkgArray != null) {
+            buildList {
+              for (i in 0 until pkgArray.length()) {
+                val p = pkgArray.optString(i)
+                if (p.isNotBlank()) add(p)
+              }
+            }
+          } else {
+            UserProfile.DEFAULT_BLOCKED_PACKAGES
+          }
+      UserProfile(
+          userId = obj.optString("userId", "guest_local_scholar"),
+          displayName = obj.optString("displayName", "Scholar"),
+          firstName = obj.optString("firstName", ""),
+          lastName = obj.optString("lastName", ""),
+          dateOfBirth = obj.optString("dateOfBirth", "2008-05-15"),
+          studentClass = obj.optString("studentClass", "JEE Aspirant"),
+          avatarPreset = obj.optString("avatarPreset", "owl"),
+          weeklyGoalMinutes = obj.optLong("weeklyGoalMinutes", 600L),
+          pomodoroFocusMinutes = obj.optLong("pomodoroFocusMinutes", 25L),
+          pomodoroBreakMinutes = obj.optLong("pomodoroBreakMinutes", 5L),
+          totalXp = obj.optLong("totalXp", 0L),
+          weeklyXp = obj.optLong("weeklyXp", 0L),
+          streakDays = obj.optLong("streakDays", 1L),
+          blockedPackages = pkgs.ifEmpty { UserProfile.DEFAULT_BLOCKED_PACKAGES },
+          shareOnLeaderboard = obj.optBoolean("shareOnLeaderboard", true),
+          twoFactorEnabled = obj.optBoolean("twoFactorEnabled", false),
+          hasShieldPassword = obj.optBoolean("hasShieldPassword", false),
+      )
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  suspend fun saveLocalProfile(profile: UserProfile) {
+    val pkgArray = JSONArray().apply { profile.blockedPackages.forEach { put(it) } }
+    val obj =
+        JSONObject().apply {
+          put("userId", profile.userId)
+          put("displayName", profile.displayName)
+          put("firstName", profile.firstName)
+          put("lastName", profile.lastName)
+          put("dateOfBirth", profile.dateOfBirth)
+          put("studentClass", profile.studentClass)
+          put("avatarPreset", profile.avatarPreset)
+          put("weeklyGoalMinutes", profile.weeklyGoalMinutes)
+          put("pomodoroFocusMinutes", profile.pomodoroFocusMinutes)
+          put("pomodoroBreakMinutes", profile.pomodoroBreakMinutes)
+          put("totalXp", profile.totalXp)
+          put("weeklyXp", profile.weeklyXp)
+          put("streakDays", profile.streakDays)
+          put("blockedPackages", pkgArray)
+          put("shareOnLeaderboard", profile.shareOnLeaderboard)
+          put("twoFactorEnabled", profile.twoFactorEnabled)
+          put("hasShieldPassword", profile.hasShieldPassword)
+        }
+    dataStore.edit { prefs -> prefs[KEY_LOCAL_PROFILE_JSON] = obj.toString() }
+  }
+
+  suspend fun loadLocalExams(): List<ExamReminder> {
+    val raw = dataStore.data.first()[KEY_LOCAL_EXAMS_JSON].orEmpty()
+    if (raw.isBlank()) return emptyList()
+    return try {
+      val array = JSONArray(raw)
+      buildList {
+        for (i in 0 until array.length()) {
+          val obj = array.optJSONObject(i) ?: continue
+          add(
+              ExamReminder(
+                  id = obj.optString("id"),
+                  userId = obj.optString("userId"),
+                  title = obj.optString("title"),
+                  subject = obj.optString("subject"),
+                  chapter = obj.optString("chapter"),
+                  lectureName = obj.optString("lectureName"),
+                  lectureUrl = obj.optString("lectureUrl"),
+                  examDateMillis = obj.optLong("examDateMillis", 1L),
+                  targetHours = obj.optLong("targetHours", 10L),
+                  completedHours = obj.optDouble("completedHours", 0.0),
+                  reminderMinutesBefore = obj.optLong("reminderMinutesBefore", 120L),
+                  priority = obj.optString("priority", ExamReminder.PRIORITY_HIGH),
+                  completed = obj.optBoolean("completed", false),
+              )
+          )
+        }
+      }
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
+  suspend fun saveLocalExams(exams: List<ExamReminder>) {
+    val array = JSONArray()
+    exams.forEach { exam ->
+      val obj =
+          JSONObject().apply {
+            put("id", exam.id)
+            put("userId", exam.userId)
+            put("title", exam.title)
+            put("subject", exam.subject)
+            put("chapter", exam.chapter)
+            put("lectureName", exam.lectureName)
+            put("lectureUrl", exam.lectureUrl)
+            put("examDateMillis", exam.examDateMillis)
+            put("targetHours", exam.targetHours)
+            put("completedHours", exam.completedHours)
+            put("reminderMinutesBefore", exam.reminderMinutesBefore)
+            put("priority", exam.priority)
+            put("completed", exam.completed)
+          }
+      array.put(obj)
+    }
+    dataStore.edit { prefs -> prefs[KEY_LOCAL_EXAMS_JSON] = array.toString() }
   }
 
   private companion object {
@@ -159,5 +308,9 @@ class LocalPrefsStore(private val context: Context) {
     val KEY_LAST_BLOCKED_PKG = stringPreferencesKey("last_blocked_pkg")
     val KEY_2FA_VERIFIED_UID = stringPreferencesKey("two_factor_verified_uid")
     val KEY_GUEST_MODE = booleanPreferencesKey("guest_mode")
+    val KEY_SAVED_SESSION_EMAIL = stringPreferencesKey("saved_session_email")
+    val KEY_SAVED_SESSION_NAME = stringPreferencesKey("saved_session_name")
+    val KEY_LOCAL_PROFILE_JSON = stringPreferencesKey("local_profile_json")
+    val KEY_LOCAL_EXAMS_JSON = stringPreferencesKey("local_exams_json")
   }
 }

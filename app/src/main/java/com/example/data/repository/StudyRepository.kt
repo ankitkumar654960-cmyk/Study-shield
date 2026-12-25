@@ -5,11 +5,13 @@ import android.util.Log
 import com.example.R
 import com.example.data.firebase.OperationType
 import com.example.data.firebase.handleFirestoreError
+import com.example.data.local.LocalPrefsStore
 import com.example.data.model.ExamReminder
 import com.example.data.model.LeaderboardEntry
 import com.example.data.model.StudySession
 import com.example.data.model.UserProfile
 import com.example.data.model.UserSecurityPii
+import com.example.util.StudyUrlUtils
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -22,16 +24,20 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 
 class StudyRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth,
+    private val prefsStore: LocalPrefsStore? = null,
 ) {
   constructor(
       context: Context
@@ -41,7 +47,43 @@ class StudyRepository(
               context.applicationContext.getString(R.string.firestore_database_id)
           ),
       auth = Firebase.auth,
+      prefsStore = LocalPrefsStore(context.applicationContext),
   )
+
+  private suspend fun ensureLocalExamsHydrated() {
+    val store = prefsStore ?: return
+    if (localExamsHydrated) return
+    localExamsMutex.withLock {
+      if (!localExamsHydrated) {
+        val persisted = store.loadLocalExams()
+        if (persisted.isNotEmpty()) {
+          localGuestExams.update { current ->
+            (persisted + current).distinctBy { it.id }.sortedBy { it.examDateMillis }
+          }
+        }
+        localExamsHydrated = true
+      }
+    }
+  }
+
+  private suspend fun persistLocalExams() {
+    prefsStore?.saveLocalExams(localGuestExams.value)
+  }
+
+  private suspend fun ensureLocalProfileHydrated() {
+    val store = prefsStore ?: return
+    if (localProfileHydrated) return
+    localProfileMutex.withLock {
+      if (!localProfileHydrated) {
+        store.loadLocalProfile()?.let { persisted -> localGuestProfile.value = persisted }
+        localProfileHydrated = true
+      }
+    }
+  }
+
+  private suspend fun persistLocalProfile() {
+    prefsStore?.saveLocalProfile(localGuestProfile.value)
+  }
 
   private fun requireUserId(): String {
     return auth.currentUser?.uid ?: "guest_local_scholar"
@@ -65,6 +107,7 @@ class StudyRepository(
   }
 
   fun observeUserProfile(userId: String): Flow<UserProfile?> = flow {
+    ensureLocalProfileHydrated()
     if (userId == "guest_local_scholar" || auth.currentUser == null) {
       emitAll(localGuestProfile)
       return@flow
@@ -136,22 +179,43 @@ class StudyRepository(
   }
 
   fun observeExams(userId: String): Flow<List<ExamReminder>> = flow {
+    ensureLocalExamsHydrated()
     if (userId == "guest_local_scholar" || auth.currentUser == null) {
-      emit(emptyList())
+      emitAll(
+          localGuestExams.map { list ->
+            list
+                .filter { it.userId == userId || it.userId == "guest_local_scholar" }
+                .sortedBy { it.examDateMillis }
+          }
+      )
       return@flow
     }
     val path = "users/$userId/exams"
-    emitAll(
+    val remoteFlow =
         db.collection("users")
             .document(userId)
             .collection("exams")
             .snapshots()
             .map { snapshot ->
-              snapshot
-                  .toObjects(ExamReminder::class.java, ServerTimestampBehavior.ESTIMATE)
-                  .sortedBy { it.examDateMillis }
+              snapshot.toObjects(ExamReminder::class.java, ServerTimestampBehavior.ESTIMATE)
             }
-            .catch { error -> unwrapAndLog(error, OperationType.LIST, path, userId) }
+            .catch { error ->
+              val firestoreError =
+                  generateSequence(error) { it.cause }
+                      .filterIsInstance<FirebaseFirestoreException>()
+                      .firstOrNull()
+              if (firestoreError == null && error is CancellationException) throw error
+              (firestoreError ?: (error as? Exception))?.let {
+                handleFirestoreError(it, OperationType.LIST, path)
+              }
+              emit(emptyList())
+            }
+    emitAll(
+        combine(remoteFlow, localGuestExams) { remote, local ->
+          (remote + local.filter { it.userId == userId })
+              .distinctBy { it.id }
+              .sortedBy { it.examDateMillis }
+        }
     )
   }
 
@@ -268,13 +332,14 @@ class StudyRepository(
       shareOnLeaderboard: Boolean,
   ): Result<Unit> {
     val safeName = displayName.trim().ifBlank { "Scholar" }.take(50)
-    val safeFirstName = firstName.trim().take(30)
-    val safeLastName = lastName.trim().take(30)
+    val safeFirstName = firstName.trim().take(40)
+    val safeLastName = lastName.trim().take(40)
     val safeDob = dateOfBirth.trim().take(20)
-    val safeClass = studentClass.trim().take(40)
-    val safeAvatar = avatarPreset.trim().ifBlank { "owl" }.take(30)
+    val safeClass = studentClass.trim().take(50)
+    val safeAvatar = avatarPreset.trim().ifBlank { "owl" }.take(500)
     val safePackages = blockedPackages.distinct().take(30)
 
+    ensureLocalProfileHydrated()
     if (isGuest) {
       localGuestProfile.update {
         it.copy(
@@ -291,6 +356,7 @@ class StudyRepository(
             shareOnLeaderboard = shareOnLeaderboard,
         )
       }
+      persistLocalProfile()
       return Result.success(Unit)
     }
 
@@ -335,6 +401,7 @@ class StudyRepository(
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, profileRef.path)
       localGuestProfile.update {
         it.copy(
             displayName = safeName,
@@ -350,6 +417,7 @@ class StudyRepository(
             shareOnLeaderboard = shareOnLeaderboard,
         )
       }
+      persistLocalProfile()
       Result.success(Unit)
     }
   }
@@ -508,33 +576,74 @@ class StudyRepository(
   suspend fun createExam(
       title: String,
       subject: String,
-      chapter: String,
-      lectureName: String,
-      lectureUrl: String,
+      chapter: String = "",
+      lectureName: String = "",
+      lectureUrl: String = "",
       examDateMillis: Long,
       targetHours: Long,
       reminderMinutesBefore: Long,
       priority: String,
   ): Result<String> {
+    if (!StudyUrlUtils.isValidOptionalUrl(lectureUrl)) {
+      return Result.failure(
+          IllegalArgumentException("Enter a valid lecture URL (e.g. https://youtube.com/...)")
+      )
+    }
+    ensureLocalExamsHydrated()
     val uid = requireUserId()
+    val safeTitle = title.trim().ifBlank { "Upcoming Task" }.take(80)
+    val safeSubject = subject.trim().ifBlank { "General" }.take(60)
+    val safeChapter = chapter.trim().take(80)
+    val safeLectureName = lectureName.trim().take(80)
+    val safeLectureUrl = StudyUrlUtils.normalizeUrl(lectureUrl)
+    val safeExamMillis = examDateMillis.coerceAtLeast(1L)
+    val safeTargetHours = targetHours.coerceIn(1L, 500L)
+    val safeReminderMins = reminderMinutesBefore.coerceIn(0L, 10080L)
+    val safePriority =
+        priority.takeIf {
+          it in setOf(ExamReminder.PRIORITY_HIGH, ExamReminder.PRIORITY_MEDIUM, ExamReminder.PRIORITY_LOW)
+        } ?: ExamReminder.PRIORITY_HIGH
     val localId = "exam_${System.currentTimeMillis()}"
+
+    val localExam =
+        ExamReminder(
+            id = localId,
+            userId = uid,
+            title = safeTitle,
+            subject = safeSubject,
+            chapter = safeChapter,
+            lectureName = safeLectureName,
+            lectureUrl = safeLectureUrl,
+            examDateMillis = safeExamMillis,
+            targetHours = safeTargetHours,
+            completedHours = 0.0,
+            reminderMinutesBefore = safeReminderMins,
+            priority = safePriority,
+            completed = false,
+        )
+
     if (isGuest || auth.currentUser == null) {
+      localGuestExams.update { current ->
+        (listOf(localExam) + current).distinctBy { it.id }.sortedBy { it.examDateMillis }
+      }
+      persistLocalExams()
       return Result.success(localId)
     }
+
     val examRef = db.collection("users").document(uid).collection("exams").document()
     val payload =
         mapOf(
             "userId" to uid,
-            "title" to title.trim().ifBlank { "Upcoming Exam" }.take(80),
-            "subject" to subject.trim().ifBlank { "General" }.take(60),
-            "chapter" to chapter.trim().take(80),
-            "lectureName" to lectureName.trim().take(80),
-            "lectureUrl" to lectureUrl.trim().take(300),
-            "examDateMillis" to examDateMillis.coerceAtLeast(1L),
-            "targetHours" to targetHours.coerceIn(1L, 500L),
+            "title" to safeTitle,
+            "subject" to safeSubject,
+            "chapter" to safeChapter,
+            "lectureName" to safeLectureName,
+            "lectureUrl" to safeLectureUrl,
+            "examDateMillis" to safeExamMillis,
+            "targetHours" to safeTargetHours,
             "completedHours" to 0.0,
-            "reminderMinutesBefore" to reminderMinutesBefore.coerceIn(0L, 10080L),
-            "priority" to priority,
+            "reminderMinutesBefore" to safeReminderMins,
+            "priority" to safePriority,
             "completed" to false,
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp(),
@@ -545,7 +654,11 @@ class StudyRepository(
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      Log.w("StudyRepository", "Remote exam save failed, keeping locally: ${e.message}")
+      handleFirestoreError(e, OperationType.WRITE, examRef.path)
+      localGuestExams.update { current ->
+        (listOf(localExam) + current).distinctBy { it.id }.sortedBy { it.examDateMillis }
+      }
+      persistLocalExams()
       Result.success(localId)
     }
   }
@@ -555,15 +668,27 @@ class StudyRepository(
       completedHours: Double,
       completed: Boolean,
   ): Result<Unit> {
-    if (isGuest) return Result.success(Unit)
-    val uid = requireUserId()
     require(examId.isNotBlank()) { "Exam ID must not be blank" }
+    val safeHours = completedHours.coerceIn(0.0, 500.0)
+    ensureLocalExamsHydrated()
+    val isLocalOnly = isGuest || auth.currentUser == null || examId.startsWith("exam_")
+    if (localGuestExams.value.any { it.id == examId } || isLocalOnly) {
+      localGuestExams.update { list ->
+        list.map { exam ->
+          if (exam.id == examId) exam.copy(completedHours = safeHours, completed = completed)
+          else exam
+        }
+      }
+      persistLocalExams()
+      if (isLocalOnly) return Result.success(Unit)
+    }
+    val uid = requireUserId()
     val examRef = db.collection("users").document(uid).collection("exams").document(examId)
     return try {
       examRef
           .update(
               mapOf(
-                  "completedHours" to completedHours.coerceIn(0.0, 500.0),
+                  "completedHours" to safeHours,
                   "completed" to completed,
                   "updatedAt" to FieldValue.serverTimestamp(),
               )
@@ -579,9 +704,15 @@ class StudyRepository(
   }
 
   suspend fun deleteExam(examId: String): Result<Unit> {
-    if (isGuest) return Result.success(Unit)
-    val uid = requireUserId()
     require(examId.isNotBlank()) { "Exam ID must not be blank" }
+    ensureLocalExamsHydrated()
+    val isLocalOnly = isGuest || auth.currentUser == null || examId.startsWith("exam_")
+    if (localGuestExams.value.any { it.id == examId } || isLocalOnly) {
+      localGuestExams.update { list -> list.filterNot { it.id == examId } }
+      persistLocalExams()
+      if (isLocalOnly) return Result.success(Unit)
+    }
+    val uid = requireUserId()
     val examRef = db.collection("users").document(uid).collection("exams").document(examId)
     return try {
       examRef.delete().await()
@@ -617,6 +748,11 @@ class StudyRepository(
 
   companion object {
     val localGuestSessions = MutableStateFlow<List<StudySession>>(emptyList())
+    val localGuestExams = MutableStateFlow<List<ExamReminder>>(emptyList())
+    @Volatile private var localExamsHydrated = false
+    private val localExamsMutex = Mutex()
+    @Volatile private var localProfileHydrated = false
+    private val localProfileMutex = Mutex()
     val localGuestProfile =
         MutableStateFlow(
             UserProfile(

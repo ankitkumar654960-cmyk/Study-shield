@@ -70,6 +70,9 @@ function validExamReminder(uid, ts = pastTimestamp()) {
     userId: uid,
     title: "Organic Chemistry Midterm",
     subject: "Chemistry",
+    chapter: "Hydrocarbons",
+    lectureName: "Lecture 04",
+    lectureUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
     examDateMillis: Date.now() + 86400000 * 5,
     targetHours: 20,
     completedHours: 4.5,
@@ -207,7 +210,7 @@ test("Study sessions: owner CRUD works, invalid mode/bounds fail, cross-user fai
   );
 });
 
-test("Exams: owner CRUD works and completedHours number check passes", async () => {
+test("Exams: owner CRUD works with lecture link fields and rejects invalid URL length", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
 
@@ -216,9 +219,32 @@ test("Exams: owner CRUD works and completedHours number check passes", async () 
       .set(validExamReminder(ALICE_UID))
   );
 
+  // Without optional lecture fields still succeeds for backwards compatibility
+  const minimalExam = validExamReminder(ALICE_UID);
+  delete minimalExam.chapter;
+  delete minimalExam.lectureName;
+  delete minimalExam.lectureUrl;
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("exams").doc("exam_minimal")
+      .set(minimalExam)
+  );
+
+  // Oversized lectureUrl rejected
+  const badExam = validExamReminder(ALICE_UID);
+  badExam.lectureUrl = "https://example.com/" + "a".repeat(310);
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("exams").doc("exam_bad")
+      .set(badExam)
+  );
+
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("exams").doc("exam_1")
-      .update({ completedHours: 8.5, completed: true, updatedAt: pastTimestamp() })
+      .update({
+        completedHours: 8.5,
+        completed: true,
+        lectureUrl: "https://youtu.be/dQw4w9WgXcQ",
+        updatedAt: pastTimestamp(),
+      })
   );
 
   await assertFails(

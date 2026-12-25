@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -47,6 +48,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -107,6 +109,7 @@ fun FocusTimerScreen(
     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
   var showCreatePwDialog by remember { mutableStateOf(false) }
+  var showAccessibilityPrompt by remember { mutableStateOf(false) }
   var customPkgInput by remember { mutableStateOf("") }
 
   if (showCreatePwDialog) {
@@ -114,14 +117,62 @@ fun FocusTimerScreen(
         onDismiss = { showCreatePwDialog = false },
         onPasswordCreated = { newPw ->
           onSetShieldPassword(newPw)
-          onStartOrResume()
+          if (!isAccessibilityEnabled) {
+            showAccessibilityPrompt = true
+          } else {
+            onStartOrResume()
+          }
+        },
+    )
+  }
+
+  if (showAccessibilityPrompt) {
+    AlertDialog(
+        onDismissRequest = { showAccessibilityPrompt = false },
+        icon = {
+          Icon(
+              imageVector = Icons.Filled.Warning,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.secondary,
+          )
+        },
+        title = { Text("Enable App Blocking Permission") },
+        text = {
+          Text(
+              "To automatically close Instagram, YouTube, Chrome, and custom distracting apps during focus, turn ON StudyShield in Accessibility Settings."
+          )
+        },
+        confirmButton = {
+          Button(
+              onClick = {
+                showAccessibilityPrompt = false
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+              },
+              modifier = Modifier.testTag("prompt_enable_accessibility_button"),
+          ) {
+            Text("Enable Shield")
+          }
+        },
+        dismissButton = {
+          TextButton(
+              onClick = {
+                showAccessibilityPrompt = false
+                onStartOrResume()
+              }
+          ) {
+            Text("Start Timer Anyway")
+          }
         },
     )
   }
 
   val subjects =
       listOf("Mathematics", "Computer Science", "Physics", "Chemistry", "Biology", "Literature")
-  val blockedList = profile?.blockedPackages ?: shieldState.blockedPackages.toList()
+  val blockedList = shieldState.blockedPackages.ifEmpty {
+    profile?.blockedPackages?.toSet() ?: emptySet()
+  }
+  val knownPackageNames = remember { DistractingAppCatalog.knownApps.map { it.packageName }.toSet() }
+  val customBlockedPackages = blockedList.filter { it !in knownPackageNames }.sorted()
   val hasPasswordConfigured =
       (profile?.hasShieldPassword == true) || shieldState.cachedPasswordHash.isNotBlank()
 
@@ -293,12 +344,12 @@ fun FocusTimerScreen(
             if (!pomodoroState.isRunning) {
               Button(
                   onClick = {
-                    if (pomodoroState.phase == PomodoroPhase.FOCUS &&
-                        pomodoroState.shieldLocked &&
-                        !hasPasswordConfigured) {
-                      showCreatePwDialog = true
-                    } else {
-                      onStartOrResume()
+                    val isShieldFocus =
+                        pomodoroState.phase == PomodoroPhase.FOCUS && pomodoroState.shieldLocked
+                    when {
+                      isShieldFocus && !hasPasswordConfigured -> showCreatePwDialog = true
+                      isShieldFocus && !isAccessibilityEnabled -> showAccessibilityPrompt = true
+                      else -> onStartOrResume()
                     }
                   },
                   modifier =
@@ -443,7 +494,7 @@ fun FocusTimerScreen(
                     text =
                         if (isAccessibilityEnabled)
                             "StudyShield Accessibility Shield is ACTIVE"
-                        else "Enable Accessibility Service to instantly block Instagram & YouTube during focus",
+                        else "Enable Accessibility Service to block Instagram, YouTube & Chrome during focus",
                     style = MaterialTheme.typography.bodyMedium,
                 )
               }
@@ -486,6 +537,20 @@ fun FocusTimerScreen(
                           )
                         }
                       } else null,
+              )
+            }
+            customBlockedPackages.forEach { pkg ->
+              FilterChip(
+                  selected = true,
+                  onClick = { if (!shieldState.isShieldActive) onToggleBlockedPackage(pkg) },
+                  label = { Text(pkg.substringAfterLast('.').ifBlank { pkg }) },
+                  leadingIcon = {
+                    Icon(
+                        Icons.Filled.Shield,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                  },
               )
             }
           }

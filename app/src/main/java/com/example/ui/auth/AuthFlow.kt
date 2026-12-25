@@ -90,6 +90,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
+private tailrec fun Context?.findActivity(): Activity? =
+    when (this) {
+      is Activity -> this
+      is android.content.ContextWrapper -> baseContext.findActivity()
+      else -> null
+    }
+
 private fun resolveDefaultWebClientId(context: Context): String? {
   val resId =
       context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
@@ -112,6 +119,10 @@ fun attemptAutoSignIn(
     onAuthSuccess()
     return
   }
+  val activity = context.findActivity() ?: run {
+    onUnauthenticated()
+    return
+  }
   val clientId =
       resolveDefaultWebClientId(context)
           ?: run {
@@ -130,7 +141,7 @@ fun attemptAutoSignIn(
 
   scope.launch {
     try {
-      val result = credentialManager.getCredential(context, request)
+      val result = credentialManager.getCredential(activity, request)
       val credential = result.credential
       if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
         val googleIdToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
@@ -140,6 +151,8 @@ fun attemptAutoSignIn(
       } else {
         onUnauthenticated()
       }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+      throw e
     } catch (_: Exception) {
       onUnauthenticated()
     }
@@ -160,14 +173,19 @@ fun onGoogleSignInClicked(
             onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
             return
           }
+  val activity =
+      context.findActivity()
+          ?: run {
+            onAuthError("Unable to open Google Sign-In dialog from current screen.")
+            return
+          }
 
   val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
   val request = GetCredentialRequest.Builder().addCredentialOption(signInOption).build()
 
   scope.launch {
     try {
-      val activityContext = context as? Activity ?: context
-      val result = credentialManager.getCredential(activityContext, request)
+      val result = credentialManager.getCredential(activity, request)
       val credential = result.credential
       if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
         val googleIdToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
@@ -180,6 +198,8 @@ fun onGoogleSignInClicked(
     } catch (e: GetCredentialCancellationException) {
       Log.w("Auth", "Google Sign-In cancelled or dismissed: ${e.message}", e)
       onAuthCancelled()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+      throw e
     } catch (e: Exception) {
       Log.e("Auth", "Google Sign-In failed", e)
       onAuthError(e.localizedMessage ?: "Sign in failed. Please try again.")
@@ -498,23 +518,25 @@ fun AuthScreen(
                     otpInput = generatedOtp
                   }
                   scope.launch {
+                    val cleanPhone = mobileInput.trim()
+                    val syntheticEmail = "$cleanPhone@studyshield.mobile"
+                    val syntheticPassword = "shield_${cleanPhone}_secure"
                     try {
-                      val cleanPhone = mobileInput.trim()
-                      val syntheticEmail = "$cleanPhone@studyshield.mobile"
-                      val syntheticPassword = "shield_${cleanPhone}_secure"
                       try {
                         Firebase.auth.signInWithEmailAndPassword(syntheticEmail, syntheticPassword).await()
                       } catch (_: Exception) {
                         try {
                           Firebase.auth.createUserWithEmailAndPassword(syntheticEmail, syntheticPassword).await()
                         } catch (_: Exception) {
-                          prefsStore.setGuestMode(true)
+                          prefsStore.saveLocalSession(syntheticEmail, cleanPhone)
                         }
                       }
                       isLoading = false
                       onAuthSuccess()
-                    } catch (e: Exception) {
-                      prefsStore.setGuestMode(true)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                      throw e
+                    } catch (_: Exception) {
+                      prefsStore.saveLocalSession(syntheticEmail, cleanPhone)
                       isLoading = false
                       onAuthSuccess()
                     }
@@ -577,6 +599,7 @@ fun AuthScreen(
                   return@Button
                 }
                 scope.launch {
+                  val displayFallback = email.substringBefore('@').ifBlank { "Scholar" }
                   try {
                     try {
                       Firebase.auth.signInWithEmailAndPassword(email, password).await()
@@ -584,13 +607,15 @@ fun AuthScreen(
                       try {
                         Firebase.auth.createUserWithEmailAndPassword(email, password).await()
                       } catch (_: Exception) {
-                        prefsStore.setGuestMode(true)
+                        prefsStore.saveLocalSession(email, displayFallback)
                       }
                     }
                     isLoading = false
                     onAuthSuccess()
-                  } catch (e: Exception) {
-                    prefsStore.setGuestMode(true)
+                  } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                  } catch (_: Exception) {
+                    prefsStore.saveLocalSession(email, displayFallback)
                     isLoading = false
                     onAuthSuccess()
                   }

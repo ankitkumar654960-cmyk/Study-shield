@@ -35,7 +35,11 @@ service cloud.firestore {
     function isValidUserProfile(data) {
       return data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50 &&
-             data.avatarPreset is string && data.avatarPreset.size() >= 1 && data.avatarPreset.size() <= 30 &&
+             (!('firstName' in data) || (data.firstName is string && data.firstName.size() <= 40)) &&
+             (!('lastName' in data) || (data.lastName is string && data.lastName.size() <= 40)) &&
+             (!('dateOfBirth' in data) || (data.dateOfBirth is string && data.dateOfBirth.size() <= 20)) &&
+             (!('studentClass' in data) || (data.studentClass is string && data.studentClass.size() <= 50)) &&
+             data.avatarPreset is string && data.avatarPreset.size() >= 1 && data.avatarPreset.size() <= 500 &&
              data.weeklyGoalMinutes is int && data.weeklyGoalMinutes >= 30 && data.weeklyGoalMinutes <= 5000 &&
              data.pomodoroFocusMinutes is int && data.pomodoroFocusMinutes >= 5 && data.pomodoroFocusMinutes <= 120 &&
              data.pomodoroBreakMinutes is int && data.pomodoroBreakMinutes >= 1 && data.pomodoroBreakMinutes <= 30 &&
@@ -78,6 +82,9 @@ service cloud.firestore {
       return data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
              data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
              data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 60 &&
+             (!('chapter' in data) || (data.chapter is string && data.chapter.size() <= 80)) &&
+             (!('lectureName' in data) || (data.lectureName is string && data.lectureName.size() <= 80)) &&
+             (!('lectureUrl' in data) || (data.lectureUrl is string && data.lectureUrl.size() <= 300)) &&
              data.examDateMillis is int && data.examDateMillis > 0 &&
              data.targetHours is int && data.targetHours >= 1 && data.targetHours <= 500 &&
              data.completedHours is number && data.completedHours >= 0 && data.completedHours <= 500 &&
@@ -91,7 +98,7 @@ service cloud.firestore {
     function isValidLeaderboardEntry(data) {
       return data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50 &&
-             data.avatarPreset is string && data.avatarPreset.size() >= 1 && data.avatarPreset.size() <= 30 &&
+             data.avatarPreset is string && data.avatarPreset.size() >= 1 && data.avatarPreset.size() <= 500 &&
              data.totalXp is int && data.totalXp >= 0 && data.totalXp <= 10000000 &&
              data.weeklyXp is int && data.weeklyXp >= 0 && data.weeklyXp <= 1000000 &&
              data.weeklyStudyMinutes is int && data.weeklyStudyMinutes >= 0 && data.weeklyStudyMinutes <= 10080 &&
@@ -117,7 +124,8 @@ service cloud.firestore {
                          'twoFactorEnabled', 'hasShieldPassword', 'createdAt', 'updatedAt'
                        ]) &&
                        incoming().keys().hasOnly([
-                         'userId', 'displayName', 'avatarPreset', 'weeklyGoalMinutes',
+                         'userId', 'displayName', 'firstName', 'lastName', 'dateOfBirth', 'studentClass',
+                         'avatarPreset', 'weeklyGoalMinutes',
                          'pomodoroFocusMinutes', 'pomodoroBreakMinutes', 'totalXp', 'weeklyXp',
                          'streakDays', 'blockedPackages', 'shareOnLeaderboard',
                          'twoFactorEnabled', 'hasShieldPassword', 'createdAt', 'updatedAt'
@@ -130,7 +138,8 @@ service cloud.firestore {
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
-                         'displayName', 'avatarPreset', 'weeklyGoalMinutes',
+                         'displayName', 'firstName', 'lastName', 'dateOfBirth', 'studentClass',
+                         'avatarPreset', 'weeklyGoalMinutes',
                          'pomodoroFocusMinutes', 'pomodoroBreakMinutes', 'totalXp', 'weeklyXp',
                          'streakDays', 'blockedPackages', 'shareOnLeaderboard',
                          'twoFactorEnabled', 'hasShieldPassword', 'updatedAt'
@@ -215,8 +224,8 @@ service cloud.firestore {
                            'priority', 'completed', 'createdAt', 'updatedAt'
                          ]) &&
                          incoming().keys().hasOnly([
-                           'userId', 'title', 'subject', 'examDateMillis',
-                           'targetHours', 'completedHours', 'reminderMinutesBefore',
+                           'userId', 'title', 'subject', 'chapter', 'lectureName', 'lectureUrl',
+                           'examDateMillis', 'targetHours', 'completedHours', 'reminderMinutesBefore',
                            'priority', 'completed', 'createdAt', 'updatedAt'
                          ]) &&
                          isValidExamReminder(incoming()));
@@ -227,9 +236,9 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly([
-                           'title', 'subject', 'examDateMillis', 'targetHours',
-                           'completedHours', 'reminderMinutesBefore', 'priority',
-                           'completed', 'updatedAt'
+                           'title', 'subject', 'chapter', 'lectureName', 'lectureUrl',
+                           'examDateMillis', 'targetHours', 'completedHours',
+                           'reminderMinutesBefore', 'priority', 'completed', 'updatedAt'
                          ]));
 
         allow delete: if isGuest(userId) || (isOwner(userId) && isValidId(examId));

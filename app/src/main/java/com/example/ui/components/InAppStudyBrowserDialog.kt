@@ -1,6 +1,8 @@
 package com.example.ui.components
 
+import android.annotation.SuppressLint
 import android.view.ViewGroup
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Arrangement
@@ -21,19 +23,25 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.unit.dp
+import com.example.util.StudyUrlUtils
 
+@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun InAppStudyBrowserDialog(
     url: String,
     title: String,
     onDismiss: () -> Unit,
 ) {
+  val resolvedUrl = remember(url) { StudyUrlUtils.toInAppBrowserUrl(url) }
+
   Dialog(
       onDismissRequest = onDismiss,
       properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -62,14 +70,21 @@ fun InAppStudyBrowserDialog(
                   maxLines = 1,
               )
               Text(
-                  text = url,
+                  text = StudyUrlUtils.normalizeUrl(url).ifBlank { url },
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
                   maxLines = 1,
               )
             }
-            IconButton(onClick = onDismiss) {
-              Icon(Icons.Filled.Close, contentDescription = "Close Browser", tint = MaterialTheme.colorScheme.onPrimaryContainer)
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("close_study_browser_button"),
+            ) {
+              Icon(
+                  Icons.Filled.Close,
+                  contentDescription = "Close Browser",
+                  tint = MaterialTheme.colorScheme.onPrimaryContainer,
+              )
             }
           }
         }
@@ -78,23 +93,28 @@ fun InAppStudyBrowserDialog(
           AndroidView(
               factory = { context ->
                 WebView(context).apply {
-                  layoutParams = ViewGroup.LayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT,
-                      ViewGroup.LayoutParams.MATCH_PARENT
-                  )
+                  layoutParams =
+                      ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                      )
                   settings.javaScriptEnabled = true
                   settings.domStorageEnabled = true
                   settings.loadWithOverviewMode = true
                   settings.useWideViewPort = true
+                  settings.mediaPlaybackRequiresUserGesture = false
                   webViewClient = WebViewClient()
-                  val finalUrl = if (url.contains("youtube.com/watch?v=")) {
-                    url.replace("watch?v=", "embed/")
-                  } else if (url.contains("youtu.be/")) {
-                    url.replace("youtu.be/", "www.youtube.com/embed/")
-                  } else {
-                    url
+                  webChromeClient = WebChromeClient()
+                  if (resolvedUrl.isNotBlank()) {
+                    tag = resolvedUrl
+                    loadUrl(resolvedUrl)
                   }
-                  loadUrl(finalUrl)
+                }
+              },
+              update = { webView ->
+                if (resolvedUrl.isNotBlank() && webView.tag != resolvedUrl) {
+                  webView.tag = resolvedUrl
+                  webView.loadUrl(resolvedUrl)
                 }
               },
               modifier = Modifier.fillMaxSize(),

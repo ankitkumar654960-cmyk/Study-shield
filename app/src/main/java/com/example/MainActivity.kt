@@ -187,17 +187,29 @@ fun AppRoot(
   }
 
   val prefsStore = remember(context) { LocalPrefsStore(context) }
-  val isGuest by prefsStore.isGuestMode.collectAsStateWithLifecycle(initialValue = false)
+  val isGuestState by prefsStore.isGuestModeOrNull.collectAsStateWithLifecycle(initialValue = null)
+  val savedEmail by prefsStore.savedSessionEmail.collectAsStateWithLifecycle(initialValue = null)
+  val savedName by prefsStore.savedSessionName.collectAsStateWithLifecycle(initialValue = null)
   val auth = remember { Firebase.auth }
   val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
   val user = currentUser
 
-  if (user == null && !isGuest) {
+  if (user == null && isGuestState == null) {
+    Box(
+        modifier = Modifier.fillMaxSize().safeDrawingPadding(),
+        contentAlignment = Alignment.Center,
+    ) {
+      androidx.compose.material3.CircularProgressIndicator()
+    }
+    return
+  }
+
+  if (user == null && isGuestState != true) {
     AuthScreen(onAuthSuccess = {})
   } else {
     val uid = user?.uid ?: "guest_local_scholar"
-    val email = user?.email ?: "guest@studyshield.local"
-    val name = user?.displayName ?: "Study Scholar"
+    val email = user?.email ?: savedEmail?.ifBlank { "guest@studyshield.local" } ?: "guest@studyshield.local"
+    val name = user?.displayName?.takeIf { it.isNotBlank() } ?: savedName?.takeIf { it.isNotBlank() } ?: "Study Scholar"
     key(uid) {
       AuthenticatedStudyApp(
           currentUserId = uid,
@@ -234,8 +246,8 @@ fun AuthenticatedStudyApp(
                       }
                   val databaseId = app.getString(R.string.firestore_database_id)
                   val db = FirebaseFirestore.getInstance(databaseId)
-                  val repository = StudyRepository(db, Firebase.auth)
                   val prefsStore = LocalPrefsStore(app.applicationContext)
+                  val repository = StudyRepository(db, Firebase.auth, prefsStore)
                   StudyViewModel(
                       repository = repository,
                       prefsStore = prefsStore,

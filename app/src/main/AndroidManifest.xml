@@ -9,13 +9,21 @@
     <queries>
         <package android:name="com.instagram.android" />
         <package android:name="com.google.android.youtube" />
+        <package android:name="com.android.chrome" />
         <package android:name="com.zhiliaoapp.musically" />
         <package android:name="com.snapchat.android" />
+        <package android:name="com.whatsapp" />
+        <package android:name="org.telegram.messenger" />
         <package android:name="com.twitter.android" />
         <package android:name="com.reddit.frontpage" />
         <package android:name="com.facebook.katana" />
+        <package android:name="in.mohalla.sharechat" />
+        <package android:name="com.mxtech.videoplayer.ad" />
         <package android:name="tv.twitch.android.app" />
         <package android:name="com.netflix.mediaclient" />
+        <package android:name="com.dts.freefireth" />
+        <package android:name="com.pubg.imnewd" />
+        <package android:name="com.roblox.client" />
     </queries>
 
     <application
