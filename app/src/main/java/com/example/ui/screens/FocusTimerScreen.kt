@@ -1,11 +1,13 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.compose.runtime.DisposableEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
@@ -96,13 +98,18 @@ fun FocusTimerScreen(
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
+  val blockerDiagnostics by StudyShieldAccessibilityService.diagnostics.collectAsStateWithLifecycle()
   var isAccessibilityEnabled by remember {
     mutableStateOf(StudyShieldAccessibilityService.isServiceEnabled(context))
+  }
+  var hasOverlayPermission by remember {
+    mutableStateOf(StudyShieldAccessibilityService.canDrawOverlays(context))
   }
   DisposableEffect(lifecycleOwner, shieldState.isShieldActive) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_RESUME) {
         isAccessibilityEnabled = StudyShieldAccessibilityService.isServiceEnabled(context)
+        hasOverlayPermission = StudyShieldAccessibilityService.canDrawOverlays(context)
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -467,9 +474,10 @@ fun FocusTimerScreen(
             )
           }
 
+          val serviceHealthy = isAccessibilityEnabled && blockerDiagnostics.isConnected
           Surface(
               color =
-                  if (isAccessibilityEnabled) MaterialTheme.colorScheme.primaryContainer
+                  if (serviceHealthy) MaterialTheme.colorScheme.primaryContainer
                   else MaterialTheme.colorScheme.secondaryContainer,
               shape = RoundedCornerShape(14.dp),
               modifier = Modifier.fillMaxWidth(),
@@ -482,23 +490,38 @@ fun FocusTimerScreen(
               Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                 Icon(
                     imageVector =
-                        if (isAccessibilityEnabled) Icons.Filled.CheckCircle
+                        if (serviceHealthy) Icons.Filled.CheckCircle
                         else Icons.Filled.Warning,
                     contentDescription = null,
                     tint =
-                        if (isAccessibilityEnabled) MaterialTheme.colorScheme.primary
+                        if (serviceHealthy) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.secondary,
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text =
-                        if (isAccessibilityEnabled)
-                            "StudyShield Accessibility Shield is ACTIVE"
-                        else "Enable Accessibility Service to block Instagram, YouTube & Chrome during focus",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                Column {
+                  Text(
+                      text =
+                          when {
+                            serviceHealthy -> "StudyShield Blocker is LIVE & Watching"
+                            isAccessibilityEnabled && !blockerDiagnostics.isConnected ->
+                                "Service enabled but stopped — toggle StudyShield OFF then ON in Accessibility"
+                            else ->
+                                "Enable Accessibility Service to block Instagram, YouTube & Chrome during focus"
+                          },
+                      style = MaterialTheme.typography.bodyMedium,
+                  )
+                  if (blockerDiagnostics.lastBlockStatus.isNotBlank() && isAccessibilityEnabled) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = blockerDiagnostics.lastBlockStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                }
               }
-              if (!isAccessibilityEnabled) {
+              if (!serviceHealthy) {
+                Spacer(modifier = Modifier.width(6.dp))
                 OutlinedButton(
                     onClick = {
                       context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -507,7 +530,45 @@ fun FocusTimerScreen(
                 ) {
                   Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
                   Spacer(modifier = Modifier.width(4.dp))
-                  Text("Enable")
+                  Text(if (isAccessibilityEnabled) "Restart" else "Enable")
+                }
+              }
+            }
+          }
+
+          if (!hasOverlayPermission) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                  modifier = Modifier.padding(12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Text(
+                    text = "Allow 'Display over other apps' so blocking works reliably on all phones",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(
+                    onClick = {
+                      val intent =
+                          Intent(
+                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:${context.packageName}"),
+                          )
+                      try {
+                        context.startActivity(intent)
+                      } catch (_: Exception) {
+                        context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                      }
+                    },
+                    modifier = Modifier.testTag("enable_overlay_button"),
+                ) {
+                  Text("Allow")
                 }
               }
             }

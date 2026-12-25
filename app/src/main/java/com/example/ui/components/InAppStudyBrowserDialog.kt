@@ -10,12 +10,14 @@ import android.graphics.Color
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import org.json.JSONObject
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -200,8 +202,11 @@ fun InAppStudyBrowserDialog(
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     maxLines = 1,
                 )
+                val subtitleUrl =
+                    if (StudyUrlUtils.isYouTubeUrl(url)) "Ad-Free via SkipCut • $resolvedUrl"
+                    else StudyUrlUtils.normalizeUrl(url).ifBlank { url }
                 Text(
-                    text = StudyUrlUtils.normalizeUrl(url).ifBlank { url },
+                    text = subtitleUrl,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
                     maxLines = 1,
@@ -254,14 +259,73 @@ fun InAppStudyBrowserDialog(
                   settings.builtInZoomControls = true
                   settings.displayZoomControls = false
                   settings.setSupportMultipleWindows(false)
+                  CookieManager.getInstance().setAcceptCookie(true)
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                  val originalYouTubeUrl =
+                      StudyUrlUtils.normalizeUrl(url).takeIf { StudyUrlUtils.isYouTubeUrl(it) }
+                  var autoSubmittedSkipCut = false
                   webViewClient =
                       object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
                             view: WebView?,
                             request: WebResourceRequest?,
                         ): Boolean {
-                          val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                          return scheme != "http" && scheme != "https"
+                          val targetUri = request?.url ?: return false
+                          val scheme = targetUri.scheme?.lowercase().orEmpty()
+                          if (scheme != "http" && scheme != "https") {
+                            return true
+                          }
+                          val targetStr = targetUri.toString()
+                          val rewritten = StudyUrlUtils.toInAppBrowserUrl(targetStr)
+                          if (rewritten != targetStr &&
+                              StudyUrlUtils.isYouTubeUrl(targetStr) &&
+                              view != null) {
+                            view.loadUrl(rewritten)
+                            return true
+                          }
+                          return false
+                        }
+
+                        override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                          super.onPageFinished(view, loadedUrl)
+                          if (view == null || autoSubmittedSkipCut || originalYouTubeUrl.isNullOrBlank()) {
+                            return
+                          }
+                          val cleanLoaded = loadedUrl.orEmpty().trimEnd('/').lowercase()
+                          if (cleanLoaded == "https://skipcut.com" ||
+                              cleanLoaded == "https://www.skipcut.com") {
+                            autoSubmittedSkipCut = true
+                            val quotedUrl = JSONObject.quote(originalYouTubeUrl)
+                            val script =
+                                """
+                                (function() {
+                                  var urlVal = $quotedUrl;
+                                  var inputs = document.querySelectorAll('input[type="url"], input[type="text"], input[name*="url"], input[placeholder*="youtube" i], input[placeholder*="paste" i], input[placeholder*="link" i]');
+                                  var target = inputs.length > 0 ? inputs[0] : null;
+                                  if (!target) return;
+                                  var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                                  if (setter && setter.set) { setter.set.call(target, urlVal); } else { target.value = urlVal; }
+                                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                                  target.dispatchEvent(new Event('change', { bubbles: true }));
+                                  var form = target.closest('form');
+                                  if (form) {
+                                    var submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button');
+                                    if (submitBtn) { submitBtn.click(); } else { form.submit(); }
+                                  } else {
+                                    target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                                    var btns = document.querySelectorAll('button');
+                                    for (var i = 0; i < btns.length; i++) {
+                                      var txt = (btns[i].innerText || '').toLowerCase();
+                                      if (txt.indexOf('play') !== -1 || txt.indexOf('watch') !== -1 || txt.indexOf('go') !== -1 || txt.indexOf('skip') !== -1 || txt.indexOf('open') !== -1) {
+                                        btns[i].click();
+                                        break;
+                                      }
+                                    }
+                                  }
+                                })();
+                                """.trimIndent()
+                            view.evaluateJavascript(script, null)
+                          }
                         }
                       }
                   webChromeClient =
