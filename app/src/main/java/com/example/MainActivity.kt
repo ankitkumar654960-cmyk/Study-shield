@@ -106,12 +106,15 @@ enum class StudyTab(
 
 class MainActivity : ComponentActivity() {
   private var blockedAppIntentState by mutableStateOf<String?>(null)
+  private var openPasswordExitState by mutableStateOf(false)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
     StudyNotificationHelper.ensureChannels(this)
     blockedAppIntentState = intent?.getStringExtra(StudyShieldAccessibilityService.EXTRA_BLOCKED_PACKAGE)
+    openPasswordExitState =
+        intent?.getBooleanExtra(StudyShieldAccessibilityService.EXTRA_OPEN_PASSWORD_EXIT, false) == true
 
     setContent {
       val prefsStore = remember { LocalPrefsStore(applicationContext) }
@@ -129,7 +132,9 @@ class MainActivity : ComponentActivity() {
       StudyShieldTheme(darkTheme = darkTheme) {
         AppRoot(
             blockedAppFromIntent = blockedAppIntentState,
+            openPasswordExitFromIntent = openPasswordExitState,
             onClearBlockedIntent = { blockedAppIntentState = null },
+            onClearPasswordExitIntent = { openPasswordExitState = false },
         )
       }
     }
@@ -140,6 +145,9 @@ class MainActivity : ComponentActivity() {
     val pkg = intent.getStringExtra(StudyShieldAccessibilityService.EXTRA_BLOCKED_PACKAGE)
     if (!pkg.isNullOrBlank()) {
       blockedAppIntentState = pkg
+    }
+    if (intent.getBooleanExtra(StudyShieldAccessibilityService.EXTRA_OPEN_PASSWORD_EXIT, false)) {
+      openPasswordExitState = true
     }
   }
 }
@@ -153,7 +161,9 @@ private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
 @Composable
 fun AppRoot(
     blockedAppFromIntent: String?,
+    openPasswordExitFromIntent: Boolean,
     onClearBlockedIntent: () -> Unit,
+    onClearPasswordExitIntent: () -> Unit,
 ) {
   val context = LocalContext.current
   val hasFirebaseApp = remember(context) { FirebaseApp.getApps(context).isNotEmpty() }
@@ -187,14 +197,12 @@ fun AppRoot(
   }
 
   val prefsStore = remember(context) { LocalPrefsStore(context) }
-  val isGuestState by prefsStore.isGuestModeOrNull.collectAsStateWithLifecycle(initialValue = null)
-  val savedEmail by prefsStore.savedSessionEmail.collectAsStateWithLifecycle(initialValue = null)
-  val savedName by prefsStore.savedSessionName.collectAsStateWithLifecycle(initialValue = null)
+  val localSession by prefsStore.localSessionState.collectAsStateWithLifecycle(initialValue = null)
   val auth = remember { Firebase.auth }
   val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
   val user = currentUser
 
-  if (user == null && isGuestState == null) {
+  if (user == null && localSession == null) {
     Box(
         modifier = Modifier.fillMaxSize().safeDrawingPadding(),
         contentAlignment = Alignment.Center,
@@ -204,19 +212,29 @@ fun AppRoot(
     return
   }
 
-  if (user == null && isGuestState != true) {
+  val activeLocalUid = localSession?.activeLocalUid
+  if (user == null && activeLocalUid.isNullOrBlank()) {
     AuthScreen(onAuthSuccess = {})
   } else {
-    val uid = user?.uid ?: "guest_local_scholar"
-    val email = user?.email ?: savedEmail?.ifBlank { "guest@studyshield.local" } ?: "guest@studyshield.local"
-    val name = user?.displayName?.takeIf { it.isNotBlank() } ?: savedName?.takeIf { it.isNotBlank() } ?: "Study Scholar"
+    val uid = user?.uid ?: activeLocalUid ?: LocalPrefsStore.GUEST_UID
+    val email =
+        user?.email
+            ?: localSession?.savedEmail?.takeIf { it.isNotBlank() }
+            ?: "guest@studyshield.local"
+    val name =
+        user?.displayName?.takeIf { it.isNotBlank() }
+            ?: localSession?.savedDisplayName?.takeIf { it.isNotBlank() }
+            ?: email.substringBefore('@').takeIf { it.isNotBlank() }
+            ?: "Study Scholar"
     key(uid) {
       AuthenticatedStudyApp(
           currentUserId = uid,
           userEmail = email,
           userDisplayName = name,
           blockedAppFromIntent = blockedAppFromIntent,
+          openPasswordExitFromIntent = openPasswordExitFromIntent,
           onClearBlockedIntent = onClearBlockedIntent,
+          onClearPasswordExitIntent = onClearPasswordExitIntent,
       )
     }
   }
@@ -228,7 +246,9 @@ fun AuthenticatedStudyApp(
     userEmail: String,
     userDisplayName: String,
     blockedAppFromIntent: String?,
+    openPasswordExitFromIntent: Boolean,
     onClearBlockedIntent: () -> Unit,
+    onClearPasswordExitIntent: () -> Unit,
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -319,6 +339,15 @@ fun AuthenticatedStudyApp(
   var activeTab by remember { mutableStateOf(StudyTab.HOME) }
   var showExitPasswordDialog by remember { mutableStateOf(false) }
   val snackbarHostState = remember { SnackbarHostState() }
+
+  LaunchedEffect(openPasswordExitFromIntent, shieldState.isShieldActive) {
+    if (openPasswordExitFromIntent && shieldState.isShieldActive) {
+      showExitPasswordDialog = true
+      onClearPasswordExitIntent()
+    } else if (openPasswordExitFromIntent) {
+      onClearPasswordExitIntent()
+    }
+  }
 
   LaunchedEffect(actionStatus) {
     val msg = actionStatus

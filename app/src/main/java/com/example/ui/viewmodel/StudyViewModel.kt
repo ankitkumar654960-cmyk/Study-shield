@@ -199,7 +199,8 @@ class StudyViewModel(
 
   init {
     viewModelScope.launch {
-      repository.ensureUserInitialized(initialDisplayName, initialEmail)
+      prefsStore.clearSecurityCredentialsIfDifferentUser(currentUserId)
+      repository.ensureUserInitialized(initialDisplayName, initialEmail, currentUserId)
     }
     // Sync offline security cache & blocked packages whenever cloud profile/PII updates
     viewModelScope.launch {
@@ -322,7 +323,10 @@ class StudyViewModel(
   fun verifyPasswordAndExitShield(passwordInput: String): Boolean {
     val storedCloudHash =
         (securityPiiState.value as? UiState.Success)?.data?.shieldPasswordHash ?: ""
-    val offlineHash = shieldRuntimeState.value.cachedPasswordHash
+    val offlineHash =
+        if (shieldRuntimeState.value.cachedUid == currentUserId) {
+          shieldRuntimeState.value.cachedPasswordHash
+        } else ""
     val activeHash = storedCloudHash.ifBlank { offlineHash }
 
     if (activeHash.isBlank()) {
@@ -379,6 +383,7 @@ class StudyViewModel(
                 currentWeeklyXp = profile?.weeklyXp ?: 0L,
                 currentWeeklyMinutes = report.totalMinutesThisWeek,
                 streakDays = (profile?.streakDays ?: 0L).coerceAtLeast(1L),
+                userId = currentUserId,
             )
         val xpGained =
             loggedMinutes * 10L +
@@ -452,6 +457,7 @@ class StudyViewModel(
               currentWeeklyXp = profile?.weeklyXp ?: 0L,
               currentWeeklyMinutes = report.totalMinutesThisWeek,
               streakDays = (profile?.streakDays ?: 0L).coerceAtLeast(1L),
+              userId = currentUserId,
           )
       _actionStatus.value =
           if (result.isSuccess) "Study session logged & synced (+XP)!"
@@ -482,6 +488,7 @@ class StudyViewModel(
               targetHours = targetHours,
               reminderMinutesBefore = reminderMinutesBefore,
               priority = priority,
+              userId = currentUserId,
           )
       result.onSuccess { examId ->
         val triggerAt = examDateMillis - reminderMinutesBefore * 60_000L
@@ -506,20 +513,20 @@ class StudyViewModel(
     viewModelScope.launch {
       val nextHours = (exam.completedHours + deltaHours).coerceIn(0.0, exam.targetHours.toDouble())
       val isNowDone = nextHours >= exam.targetHours.toDouble()
-      repository.updateExamProgress(exam.id, nextHours, isNowDone)
+      repository.updateExamProgress(exam.id, nextHours, isNowDone, userId = currentUserId)
     }
   }
 
   fun toggleExamCompleted(exam: ExamReminder) {
     viewModelScope.launch {
-      repository.updateExamProgress(exam.id, exam.completedHours, !exam.completed)
+      repository.updateExamProgress(exam.id, exam.completedHours, !exam.completed, userId = currentUserId)
     }
   }
 
   fun deleteExam(examId: String) {
     viewModelScope.launch {
       StudyNotificationHelper.cancelExamReminder(appContext, examId)
-      repository.deleteExam(examId)
+      repository.deleteExam(examId, userId = currentUserId)
     }
   }
 
@@ -610,6 +617,7 @@ class StudyViewModel(
               pomodoroBreakMinutes = pomodoroBreakMinutes,
               blockedPackages = blockedPackages,
               shareOnLeaderboard = shareOnLeaderboard,
+              userId = currentUserId,
           )
       _actionStatus.value =
           if (result.isSuccess) "Profile preferences saved & synced."
@@ -679,6 +687,7 @@ class StudyViewModel(
               totpSecret = finalSecret,
               hasShieldPassword = hasPw,
               shieldPasswordHash = finalPwHash,
+              userId = currentUserId,
           )
       _actionStatus.value =
           if (result.isSuccess) "Security, contact & 2FA settings updated."

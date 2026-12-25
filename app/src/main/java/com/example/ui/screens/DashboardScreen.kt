@@ -217,7 +217,7 @@ fun DashboardScreen(
                 )
                 Text(
                     text =
-                        "Studying ${shieldState.activeSubject} • Instagram & ${shieldState.blockedPackages.size} apps blocked",
+                        "Studying ${shieldState.activeSubject} • ${shieldState.blockedPackages.size} apps blocked",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
                 )

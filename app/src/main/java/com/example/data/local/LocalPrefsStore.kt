@@ -10,7 +10,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.ExamReminder
+import com.example.data.model.StudySession
 import com.example.data.model.UserProfile
+import com.example.data.model.UserSecurityPii
+import com.example.util.SecurityUtils
+import java.util.Locale
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +47,13 @@ data class ShieldRuntimeState(
     val cachedPasswordHash: String = "",
     val cachedUid: String = "",
     val lastBlockedAppPackage: String? = null,
+)
+
+data class LocalSessionState(
+    val activeLocalUid: String? = null,
+    val isGuestMode: Boolean = false,
+    val savedEmail: String = "",
+    val savedDisplayName: String = "",
 )
 
 /**
@@ -84,6 +95,32 @@ class LocalPrefsStore(private val context: Context) {
   val twoFactorVerifiedUid: Flow<String?> =
       dataStore.data.map { prefs -> prefs[KEY_2FA_VERIFIED_UID] }
 
+  val localSessionState: Flow<LocalSessionState> =
+      dataStore.data.map { prefs ->
+        val legacyGuest = prefs[KEY_GUEST_MODE] ?: false
+        val activeUid =
+            prefs[KEY_ACTIVE_LOCAL_UID]?.takeIf { it.isNotBlank() }
+                ?: if (legacyGuest) GUEST_UID else null
+        LocalSessionState(
+            activeLocalUid = activeUid,
+            isGuestMode = activeUid == GUEST_UID,
+            savedEmail = prefs[KEY_SAVED_SESSION_EMAIL].orEmpty(),
+            savedDisplayName = prefs[KEY_SAVED_SESSION_NAME].orEmpty(),
+        )
+      }
+
+  val isGuestMode: Flow<Boolean> =
+      localSessionState.map { it.activeLocalUid != null }
+
+  val isGuestModeOrNull: Flow<Boolean?> =
+      localSessionState.map { it.activeLocalUid != null }
+
+  val savedSessionEmail: Flow<String?> =
+      dataStore.data.map { prefs -> prefs[KEY_SAVED_SESSION_EMAIL] }
+
+  val savedSessionName: Flow<String?> =
+      dataStore.data.map { prefs -> prefs[KEY_SAVED_SESSION_NAME] }
+
   suspend fun setThemePreference(theme: ThemePreference) {
     dataStore.edit { prefs -> prefs[KEY_THEME] = theme.key }
   }
@@ -124,6 +161,21 @@ class LocalPrefsStore(private val context: Context) {
     ShieldStateHolder.update { it.copy(cachedUid = uid, cachedPasswordHash = passwordHash) }
   }
 
+  suspend fun clearSecurityCredentialsIfDifferentUser(uid: String) {
+    var shouldClear = false
+    dataStore.edit { prefs ->
+      val cached = prefs[KEY_CACHED_UID].orEmpty()
+      if (cached.isNotBlank() && cached != uid) {
+        prefs.remove(KEY_CACHED_UID)
+        prefs.remove(KEY_SHIELD_PW_HASH)
+        shouldClear = true
+      }
+    }
+    if (shouldClear) {
+      ShieldStateHolder.update { it.copy(cachedUid = "", cachedPasswordHash = "") }
+    }
+  }
+
   suspend fun recordBlockedAttempt(packageName: String?) {
     dataStore.edit { prefs ->
       if (packageName == null) {
@@ -145,38 +197,140 @@ class LocalPrefsStore(private val context: Context) {
     }
   }
 
-  val isGuestMode: Flow<Boolean> =
-      dataStore.data.map { prefs -> prefs[KEY_GUEST_MODE] ?: false }
-
-  val isGuestModeOrNull: Flow<Boolean?> =
-      dataStore.data.map { prefs -> prefs[KEY_GUEST_MODE] ?: false }
-
-  val savedSessionEmail: Flow<String?> =
-      dataStore.data.map { prefs -> prefs[KEY_SAVED_SESSION_EMAIL] }
-
-  val savedSessionName: Flow<String?> =
-      dataStore.data.map { prefs -> prefs[KEY_SAVED_SESSION_NAME] }
-
   suspend fun setGuestMode(guest: Boolean) {
+    if (guest) {
+      saveLocalSession(
+          userId = GUEST_UID,
+          email = "guest@studyshield.local",
+          displayName = "Study Scholar",
+          isGuest = true,
+      )
+    } else {
+      clearActiveSession()
+    }
+  }
+
+  suspend fun saveLocalSession(
+      userId: String,
+      email: String,
+      displayName: String,
+      isGuest: Boolean = false,
+  ) {
     dataStore.edit { prefs ->
-      prefs[KEY_GUEST_MODE] = guest
-      if (!guest) {
-        prefs.remove(KEY_SAVED_SESSION_EMAIL)
-        prefs.remove(KEY_SAVED_SESSION_NAME)
+      prefs[KEY_ACTIVE_LOCAL_UID] = userId
+      prefs[KEY_GUEST_MODE] = isGuest || userId == GUEST_UID
+      if (email.isNotBlank()) prefs[KEY_SAVED_SESSION_EMAIL] = email.trim()
+      else prefs.remove(KEY_SAVED_SESSION_EMAIL)
+      if (displayName.isNotBlank()) prefs[KEY_SAVED_SESSION_NAME] = displayName.trim()
+      else prefs.remove(KEY_SAVED_SESSION_NAME)
+    }
+  }
+
+  suspend fun clearActiveSession() {
+    dataStore.edit { prefs ->
+      prefs.remove(KEY_ACTIVE_LOCAL_UID)
+      prefs[KEY_GUEST_MODE] = false
+      prefs.remove(KEY_SAVED_SESSION_EMAIL)
+      prefs.remove(KEY_SAVED_SESSION_NAME)
+      prefs.remove(KEY_2FA_VERIFIED_UID)
+    }
+  }
+
+  fun localEmailAccountId(email: String): String {
+    val key = email.trim().lowercase(Locale.US)
+    return "local_email_" + SecurityUtils.sha256(key).take(20)
+  }
+
+  fun localPhoneAccountId(phone: String): String {
+    val cleanDigits = phone.filter { it.isDigit() }
+    return "local_phone_" + SecurityUtils.sha256(cleanDigits).take(20)
+  }
+
+  suspend fun hasLocalEmailAccount(email: String): Boolean {
+    val emailKey = email.trim().lowercase(Locale.US)
+    val raw = dataStore.data.first()[KEY_LOCAL_ACCOUNTS_JSON].orEmpty()
+    if (raw.isBlank()) return false
+    return try {
+      JSONObject(raw).has(emailKey)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  /**
+   * Manages isolated password-protected local email accounts when Firebase Email/Password
+   * authentication is disabled or offline. Every unique email gets its own UID and saved data.
+   */
+  suspend fun authenticateLocalEmailAccount(
+      email: String,
+      password: String,
+      isCreateAccount: Boolean,
+  ): Result<Pair<String, String>> {
+    val emailKey = email.trim().lowercase(Locale.US)
+    val displayFallback = emailKey.substringBefore('@').ifBlank { "Scholar" }
+    val uid = localEmailAccountId(emailKey)
+    val passwordHash = SecurityUtils.sha256("studyshield_acct_v1:$uid:$password")
+
+    var outcome: Result<Pair<String, String>> = Result.failure(IllegalStateException("Auth failed"))
+    dataStore.edit { prefs ->
+      val accountsObj =
+          try {
+            val raw = prefs[KEY_LOCAL_ACCOUNTS_JSON].orEmpty()
+            if (raw.isBlank()) JSONObject() else JSONObject(raw)
+          } catch (_: Exception) {
+            JSONObject()
+          }
+
+      if (accountsObj.has(emailKey)) {
+        val existing = accountsObj.optJSONObject(emailKey)
+        if (isCreateAccount) {
+          outcome =
+              Result.failure(
+                  IllegalStateException("This email is already registered. Switch to Sign In.")
+              )
+        } else {
+          val storedHash = existing?.optString("passwordHash").orEmpty()
+          val storedUid = existing?.optString("uid").orEmpty().ifBlank { uid }
+          val storedName = existing?.optString("displayName").orEmpty().ifBlank { displayFallback }
+          if (storedHash == passwordHash) {
+            outcome = Result.success(storedUid to storedName)
+          } else {
+            outcome =
+                Result.failure(
+                    IllegalArgumentException("Wrong password. Please check and try again.")
+                )
+          }
+        }
+      } else {
+        val entry =
+            JSONObject().apply {
+              put("uid", uid)
+              put("email", emailKey)
+              put("passwordHash", passwordHash)
+              put("displayName", displayFallback)
+            }
+        accountsObj.put(emailKey, entry)
+        prefs[KEY_LOCAL_ACCOUNTS_JSON] = accountsObj.toString()
+        outcome = Result.success(uid to displayFallback)
       }
     }
+    return outcome
   }
 
-  suspend fun saveLocalSession(email: String, displayName: String) {
-    dataStore.edit { prefs ->
-      prefs[KEY_GUEST_MODE] = true
-      if (email.isNotBlank()) prefs[KEY_SAVED_SESSION_EMAIL] = email.trim()
-      if (displayName.isNotBlank()) prefs[KEY_SAVED_SESSION_NAME] = displayName.trim()
-    }
-  }
+  private fun profileKey(userId: String) = stringPreferencesKey("local_profile_${safeKey(userId)}")
+  private fun examsKey(userId: String) = stringPreferencesKey("local_exams_${safeKey(userId)}")
+  private fun sessionsKey(userId: String) = stringPreferencesKey("local_sessions_${safeKey(userId)}")
+  private fun piiKey(userId: String) = stringPreferencesKey("local_pii_${safeKey(userId)}")
 
-  suspend fun loadLocalProfile(): UserProfile? {
-    val raw = dataStore.data.first()[KEY_LOCAL_PROFILE_JSON].orEmpty()
+  private fun safeKey(userId: String): String =
+      userId.replace(Regex("[^a-zA-Z0-9_]"), "_").take(64).ifBlank { GUEST_UID }
+
+  suspend fun loadLocalProfile(userId: String): UserProfile? {
+    val prefs = dataStore.data.first()
+    val raw =
+        prefs[profileKey(userId)].orEmpty().ifBlank {
+          if (userId == GUEST_UID) prefs[KEY_LOCAL_PROFILE_JSON].orEmpty() else ""
+        }
     if (raw.isBlank()) return null
     return try {
       val obj = JSONObject(raw)
@@ -193,7 +347,7 @@ class LocalPrefsStore(private val context: Context) {
             UserProfile.DEFAULT_BLOCKED_PACKAGES
           }
       UserProfile(
-          userId = obj.optString("userId", "guest_local_scholar"),
+          userId = obj.optString("userId", userId),
           displayName = obj.optString("displayName", "Scholar"),
           firstName = obj.optString("firstName", ""),
           lastName = obj.optString("lastName", ""),
@@ -216,11 +370,11 @@ class LocalPrefsStore(private val context: Context) {
     }
   }
 
-  suspend fun saveLocalProfile(profile: UserProfile) {
+  suspend fun saveLocalProfile(userId: String, profile: UserProfile) {
     val pkgArray = JSONArray().apply { profile.blockedPackages.forEach { put(it) } }
     val obj =
         JSONObject().apply {
-          put("userId", profile.userId)
+          put("userId", userId)
           put("displayName", profile.displayName)
           put("firstName", profile.firstName)
           put("lastName", profile.lastName)
@@ -238,11 +392,46 @@ class LocalPrefsStore(private val context: Context) {
           put("twoFactorEnabled", profile.twoFactorEnabled)
           put("hasShieldPassword", profile.hasShieldPassword)
         }
-    dataStore.edit { prefs -> prefs[KEY_LOCAL_PROFILE_JSON] = obj.toString() }
+    dataStore.edit { prefs -> prefs[profileKey(userId)] = obj.toString() }
   }
 
-  suspend fun loadLocalExams(): List<ExamReminder> {
-    val raw = dataStore.data.first()[KEY_LOCAL_EXAMS_JSON].orEmpty()
+  suspend fun loadLocalSecurityPii(userId: String, fallbackEmail: String = ""): UserSecurityPii {
+    val raw = dataStore.data.first()[piiKey(userId)].orEmpty()
+    if (raw.isBlank()) {
+      return UserSecurityPii(userId = userId, email = fallbackEmail)
+    }
+    return try {
+      val obj = JSONObject(raw)
+      UserSecurityPii(
+          userId = obj.optString("userId", userId),
+          email = obj.optString("email", fallbackEmail).ifBlank { fallbackEmail },
+          phoneNumber = obj.optString("phoneNumber", ""),
+          totpSecret = obj.optString("totpSecret", ""),
+          shieldPasswordHash = obj.optString("shieldPasswordHash", ""),
+      )
+    } catch (_: Exception) {
+      UserSecurityPii(userId = userId, email = fallbackEmail)
+    }
+  }
+
+  suspend fun saveLocalSecurityPii(userId: String, pii: UserSecurityPii) {
+    val obj =
+        JSONObject().apply {
+          put("userId", userId)
+          put("email", pii.email)
+          put("phoneNumber", pii.phoneNumber)
+          put("totpSecret", pii.totpSecret)
+          put("shieldPasswordHash", pii.shieldPasswordHash)
+        }
+    dataStore.edit { prefs -> prefs[piiKey(userId)] = obj.toString() }
+  }
+
+  suspend fun loadLocalExams(userId: String): List<ExamReminder> {
+    val prefs = dataStore.data.first()
+    val raw =
+        prefs[examsKey(userId)].orEmpty().ifBlank {
+          if (userId == GUEST_UID) prefs[KEY_LOCAL_EXAMS_JSON].orEmpty() else ""
+        }
     if (raw.isBlank()) return emptyList()
     return try {
       val array = JSONArray(raw)
@@ -252,7 +441,7 @@ class LocalPrefsStore(private val context: Context) {
           add(
               ExamReminder(
                   id = obj.optString("id"),
-                  userId = obj.optString("userId"),
+                  userId = obj.optString("userId", userId),
                   title = obj.optString("title"),
                   subject = obj.optString("subject"),
                   chapter = obj.optString("chapter"),
@@ -273,13 +462,13 @@ class LocalPrefsStore(private val context: Context) {
     }
   }
 
-  suspend fun saveLocalExams(exams: List<ExamReminder>) {
+  suspend fun saveLocalExams(userId: String, exams: List<ExamReminder>) {
     val array = JSONArray()
     exams.forEach { exam ->
       val obj =
           JSONObject().apply {
             put("id", exam.id)
-            put("userId", exam.userId)
+            put("userId", userId)
             put("title", exam.title)
             put("subject", exam.subject)
             put("chapter", exam.chapter)
@@ -294,23 +483,75 @@ class LocalPrefsStore(private val context: Context) {
           }
       array.put(obj)
     }
-    dataStore.edit { prefs -> prefs[KEY_LOCAL_EXAMS_JSON] = array.toString() }
+    dataStore.edit { prefs -> prefs[examsKey(userId)] = array.toString() }
   }
 
-  private companion object {
-    val KEY_THEME = stringPreferencesKey("theme_preference")
-    val KEY_SHIELD_ACTIVE = booleanPreferencesKey("shield_active")
-    val KEY_ACTIVE_SUBJECT = stringPreferencesKey("active_subject")
-    val KEY_SESSION_END_MS = longPreferencesKey("session_end_epoch_ms")
-    val KEY_BLOCKED_PACKAGES = stringSetPreferencesKey("blocked_packages")
-    val KEY_SHIELD_PW_HASH = stringPreferencesKey("shield_pw_hash")
-    val KEY_CACHED_UID = stringPreferencesKey("cached_uid")
-    val KEY_LAST_BLOCKED_PKG = stringPreferencesKey("last_blocked_pkg")
-    val KEY_2FA_VERIFIED_UID = stringPreferencesKey("two_factor_verified_uid")
-    val KEY_GUEST_MODE = booleanPreferencesKey("guest_mode")
-    val KEY_SAVED_SESSION_EMAIL = stringPreferencesKey("saved_session_email")
-    val KEY_SAVED_SESSION_NAME = stringPreferencesKey("saved_session_name")
-    val KEY_LOCAL_PROFILE_JSON = stringPreferencesKey("local_profile_json")
-    val KEY_LOCAL_EXAMS_JSON = stringPreferencesKey("local_exams_json")
+  suspend fun loadLocalSessions(userId: String): List<StudySession> {
+    val raw = dataStore.data.first()[sessionsKey(userId)].orEmpty()
+    if (raw.isBlank()) return emptyList()
+    return try {
+      val array = JSONArray(raw)
+      buildList {
+        for (i in 0 until array.length()) {
+          val obj = array.optJSONObject(i) ?: continue
+          add(
+              StudySession(
+                  id = obj.optString("id"),
+                  userId = obj.optString("userId", userId),
+                  subject = obj.optString("subject"),
+                  durationMinutes = obj.optLong("durationMinutes", 25L),
+                  xpEarned = obj.optLong("xpEarned", 0L),
+                  mode = obj.optString("mode", StudySession.MODE_POMODORO),
+                  shieldEnabled = obj.optBoolean("shieldEnabled", true),
+                  notes = obj.optString("notes", ""),
+                  sessionDate = obj.optString("sessionDate", ""),
+              )
+          )
+        }
+      }
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
+  suspend fun saveLocalSessions(userId: String, sessions: List<StudySession>) {
+    val array = JSONArray()
+    sessions.take(200).forEach { session ->
+      val obj =
+          JSONObject().apply {
+            put("id", session.id)
+            put("userId", userId)
+            put("subject", session.subject)
+            put("durationMinutes", session.durationMinutes)
+            put("xpEarned", session.xpEarned)
+            put("mode", session.mode)
+            put("shieldEnabled", session.shieldEnabled)
+            put("notes", session.notes)
+            put("sessionDate", session.sessionDate)
+          }
+      array.put(obj)
+    }
+    dataStore.edit { prefs -> prefs[sessionsKey(userId)] = array.toString() }
+  }
+
+  companion object {
+    const val GUEST_UID = "guest_local_scholar"
+
+    private val KEY_THEME = stringPreferencesKey("theme_preference")
+    private val KEY_SHIELD_ACTIVE = booleanPreferencesKey("shield_active")
+    private val KEY_ACTIVE_SUBJECT = stringPreferencesKey("active_subject")
+    private val KEY_SESSION_END_MS = longPreferencesKey("session_end_epoch_ms")
+    private val KEY_BLOCKED_PACKAGES = stringSetPreferencesKey("blocked_packages")
+    private val KEY_SHIELD_PW_HASH = stringPreferencesKey("shield_pw_hash")
+    private val KEY_CACHED_UID = stringPreferencesKey("cached_uid")
+    private val KEY_LAST_BLOCKED_PKG = stringPreferencesKey("last_blocked_pkg")
+    private val KEY_2FA_VERIFIED_UID = stringPreferencesKey("two_factor_verified_uid")
+    private val KEY_GUEST_MODE = booleanPreferencesKey("guest_mode")
+    private val KEY_ACTIVE_LOCAL_UID = stringPreferencesKey("active_local_uid")
+    private val KEY_SAVED_SESSION_EMAIL = stringPreferencesKey("saved_session_email")
+    private val KEY_SAVED_SESSION_NAME = stringPreferencesKey("saved_session_name")
+    private val KEY_LOCAL_ACCOUNTS_JSON = stringPreferencesKey("local_email_accounts_json")
+    private val KEY_LOCAL_PROFILE_JSON = stringPreferencesKey("local_profile_json")
+    private val KEY_LOCAL_EXAMS_JSON = stringPreferencesKey("local_exams_json")
   }
 }

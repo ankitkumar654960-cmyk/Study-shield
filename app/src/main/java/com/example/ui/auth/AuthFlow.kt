@@ -3,8 +3,7 @@ package com.example.ui.auth
 import android.app.Activity
 import android.content.Context
 import android.util.Log
-import com.example.notifications.StudyNotificationHelper
-import java.util.Locale
+import android.util.Patterns
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,6 +42,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -66,6 +68,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.ClearCredentialStateRequest
@@ -75,14 +78,23 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.example.R
 import com.example.data.local.LocalPrefsStore
+import com.example.notifications.StudyNotificationHelper
 import com.example.util.SecurityUtils
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.FirebaseAuthWeakPasswordException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -147,11 +159,12 @@ fun attemptAutoSignIn(
         val googleIdToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
         val authCredential = GoogleAuthProvider.getCredential(googleIdToken, null)
         Firebase.auth.signInWithCredential(authCredential).await()
+        LocalPrefsStore(context.applicationContext).clearActiveSession()
         onAuthSuccess()
       } else {
         onUnauthenticated()
       }
-    } catch (e: kotlinx.coroutines.CancellationException) {
+    } catch (e: CancellationException) {
       throw e
     } catch (_: Exception) {
       onUnauthenticated()
@@ -191,6 +204,7 @@ fun onGoogleSignInClicked(
         val googleIdToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
         val authCredential = GoogleAuthProvider.getCredential(googleIdToken, null)
         Firebase.auth.signInWithCredential(authCredential).await()
+        LocalPrefsStore(context.applicationContext).clearActiveSession()
         onAuthSuccess()
       } else {
         onAuthError("Unexpected credential type returned.")
@@ -198,7 +212,7 @@ fun onGoogleSignInClicked(
     } catch (e: GetCredentialCancellationException) {
       Log.w("Auth", "Google Sign-In cancelled or dismissed: ${e.message}", e)
       onAuthCancelled()
-    } catch (e: kotlinx.coroutines.CancellationException) {
+    } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       Log.e("Auth", "Google Sign-In failed", e)
@@ -222,9 +236,9 @@ fun signOutUser(
         Log.w("Auth", "Failed to clear credential state: ${e.message}")
       } finally {
         try {
-          prefsStore.setGuestMode(false)
-          prefsStore.setTwoFactorVerifiedUid(null)
-        } catch (_: Exception) {}
+          prefsStore.clearActiveSession()
+        } catch (_: Exception) {
+        }
         Firebase.auth.signOut()
         onSignOutComplete()
       }
@@ -363,7 +377,7 @@ fun AuthScreen(
           FeatureBullet(
               icon = Icons.Filled.Timer,
               title = "Pomodoro & Deep Focus",
-              subtitle = "Earn XP while blocking Instagram & YouTube",
+              subtitle = "Earn XP while blocking Instagram, YouTube & Chrome",
           )
           FeatureBullet(
               icon = Icons.Filled.Lock,
@@ -377,8 +391,8 @@ fun AuthScreen(
           )
           FeatureBullet(
               icon = Icons.Filled.CloudSync,
-              title = "Cross-Device Cloud Sync",
-              subtitle = "Seamless access on phone and tablet, online or offline",
+              title = "Separate Account Data",
+              subtitle = "Every user gets their own saved profile, tasks & logs",
           )
         }
       }
@@ -390,6 +404,7 @@ fun AuthScreen(
           horizontalAlignment = Alignment.CenterHorizontally,
       ) {
         var showEmailLogin by remember { mutableStateOf(false) }
+        var emailMode by remember { mutableIntStateOf(0) } // 0 = Sign In, 1 = Create Account
         var showMobileLogin by remember { mutableStateOf(false) }
         var emailInput by remember { mutableStateOf("") }
         var passwordInput by remember { mutableStateOf("") }
@@ -420,7 +435,10 @@ fun AuthScreen(
           if (!otpSent) {
             OutlinedTextField(
                 value = mobileInput,
-                onValueChange = { mobileInput = it.filter { ch -> ch.isDigit() || ch == '+' }.take(15); errorMessage = null },
+                onValueChange = {
+                  mobileInput = it.filter { ch -> ch.isDigit() || ch == '+' }.take(15)
+                  errorMessage = null
+                },
                 label = { Text("Mobile Number (10 to 15 digits)") },
                 placeholder = { Text("9876543210 or +91...") },
                 singleLine = true,
@@ -432,10 +450,8 @@ fun AuthScreen(
             Button(
                 onClick = {
                   errorMessage = null
-                  isLoading = true
                   val cleanPhone = mobileInput.trim().filter { it.isDigit() }
                   if (cleanPhone.length < 10) {
-                    isLoading = false
                     errorMessage = "Please enter a valid mobile number (min 10 digits)."
                     return@Button
                   }
@@ -449,26 +465,20 @@ fun AuthScreen(
                       title = "StudyShield SMS Verification",
                       body = "Your OTP verification code is $otp. Enter this code to sign in.",
                   )
-                  isLoading = false
                   otpSent = true
                 },
                 enabled = !isLoading,
                 modifier = Modifier.fillMaxWidth().height(52.dp).testTag("send_otp_button"),
                 shape = RoundedCornerShape(16.dp),
             ) {
-              if (isLoading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(20.dp),
-                    color = MaterialTheme.colorScheme.onPrimary,
-                    strokeWidth = 2.dp,
-                )
-              } else {
-                Text("Send SMS Verification OTP", style = MaterialTheme.typography.labelLarge)
-              }
+              Text("Send Verification OTP", style = MaterialTheme.typography.labelLarge)
             }
           } else {
             Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                colors =
+                    CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer
+                    ),
                 modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 shape = RoundedCornerShape(16.dp),
             ) {
@@ -477,7 +487,7 @@ fun AuthScreen(
                   horizontalAlignment = Alignment.CenterHorizontally,
               ) {
                 Text(
-                    text = "SMS OTP Code Generated",
+                    text = "OTP Code Generated",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
@@ -499,46 +509,69 @@ fun AuthScreen(
             Spacer(modifier = Modifier.height(10.dp))
             OutlinedTextField(
                 value = otpInput,
-                onValueChange = { otpInput = it.filter { ch -> ch.isDigit() }.take(6); errorMessage = null },
-                label = { Text("Enter 6-Digit SMS OTP") },
+                onValueChange = {
+                  otpInput = it.filter { ch -> ch.isDigit() }.take(6)
+                  errorMessage = null
+                },
+                label = { Text("Enter 6-Digit OTP") },
                 placeholder = { Text(generatedOtp) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth().testTag("otp_input"),
                 shape = RoundedCornerShape(14.dp),
-                textStyle = MaterialTheme.typography.headlineMedium.copy(textAlign = TextAlign.Center),
+                textStyle =
+                    MaterialTheme.typography.headlineMedium.copy(textAlign = TextAlign.Center),
             )
             Spacer(modifier = Modifier.height(14.dp))
             Button(
                 onClick = {
                   errorMessage = null
-                  isLoading = true
                   val code = otpInput.trim()
-                  if (code.length != 6) {
-                    otpInput = generatedOtp
+                  if (code != generatedOtp) {
+                    errorMessage = "Please enter the 6-digit OTP shown above."
+                    return@Button
                   }
+                  isLoading = true
                   scope.launch {
-                    val cleanPhone = mobileInput.trim()
-                    val syntheticEmail = "$cleanPhone@studyshield.mobile"
-                    val syntheticPassword = "shield_${cleanPhone}_secure"
+                    val cleanDigits = mobileInput.trim().filter { it.isDigit() }
+                    val syntheticEmail = "$cleanDigits@studyshield.mobile"
+                    val syntheticPassword =
+                        "ss_${SecurityUtils.sha256("phone:$cleanDigits").take(20)}"
                     try {
-                      try {
-                        Firebase.auth.signInWithEmailAndPassword(syntheticEmail, syntheticPassword).await()
-                      } catch (_: Exception) {
-                        try {
-                          Firebase.auth.createUserWithEmailAndPassword(syntheticEmail, syntheticPassword).await()
-                        } catch (_: Exception) {
-                          prefsStore.saveLocalSession(syntheticEmail, cleanPhone)
-                        }
+                      val firebaseSucceeded =
+                          try {
+                            try {
+                              Firebase.auth
+                                  .signInWithEmailAndPassword(syntheticEmail, syntheticPassword)
+                                  .await()
+                            } catch (e: FirebaseAuthInvalidUserException) {
+                              Firebase.auth
+                                  .createUserWithEmailAndPassword(syntheticEmail, syntheticPassword)
+                                  .await()
+                            }
+                            prefsStore.clearActiveSession()
+                            true
+                          } catch (e: CancellationException) {
+                            throw e
+                          } catch (_: Exception) {
+                            false
+                          }
+                      if (!firebaseSucceeded) {
+                        val phoneUid = prefsStore.localPhoneAccountId(cleanDigits)
+                        prefsStore.saveLocalSession(
+                            userId = phoneUid,
+                            email = syntheticEmail,
+                            displayName = mobileInput.trim(),
+                            isGuest = false,
+                        )
                       }
                       isLoading = false
                       onAuthSuccess()
-                    } catch (e: kotlinx.coroutines.CancellationException) {
+                    } catch (e: CancellationException) {
                       throw e
-                    } catch (_: Exception) {
-                      prefsStore.saveLocalSession(syntheticEmail, cleanPhone)
+                    } catch (e: Exception) {
                       isLoading = false
-                      onAuthSuccess()
+                      errorMessage = e.localizedMessage ?: "Mobile sign-in failed."
                     }
                   }
                 },
@@ -562,10 +595,31 @@ fun AuthScreen(
             }
           }
           Spacer(modifier = Modifier.height(6.dp))
-          TextButton(onClick = { showMobileLogin = false }) {
+          TextButton(onClick = { showMobileLogin = false; errorMessage = null }) {
             Text("Back to Google / Email Sign-In")
           }
         } else if (showEmailLogin) {
+          SingleChoiceSegmentedButtonRow(
+              modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+          ) {
+            SegmentedButton(
+                selected = emailMode == 0,
+                onClick = { emailMode = 0; errorMessage = null },
+                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                modifier = Modifier.testTag("email_mode_sign_in"),
+            ) {
+              Text("Sign In")
+            }
+            SegmentedButton(
+                selected = emailMode == 1,
+                onClick = { emailMode = 1; errorMessage = null },
+                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                modifier = Modifier.testTag("email_mode_register"),
+            ) {
+              Text("Create Account")
+            }
+          }
+
           OutlinedTextField(
               value = emailInput,
               onValueChange = { emailInput = it; errorMessage = null },
@@ -581,7 +635,7 @@ fun AuthScreen(
               onValueChange = { passwordInput = it; errorMessage = null },
               label = { Text("Password (Min 6 chars)") },
               singleLine = true,
-              visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+              visualTransformation = PasswordVisualTransformation(),
               keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
               modifier = Modifier.fillMaxWidth().testTag("password_input"),
               shape = RoundedCornerShape(14.dp),
@@ -590,34 +644,38 @@ fun AuthScreen(
           Button(
               onClick = {
                 errorMessage = null
-                isLoading = true
-                val email = emailInput.trim()
+                val email = emailInput.trim().lowercase(Locale.US)
                 val password = passwordInput.trim()
-                if (email.isBlank() || password.length < 6) {
-                  isLoading = false
-                  errorMessage = "Please enter a valid email and password (min 6 characters)."
+                if (!Patterns.EMAIL_ADDRESS.matcher(email).matches()) {
+                  errorMessage = "Please enter a valid email address."
                   return@Button
                 }
+                if (password.length < 6) {
+                  errorMessage = "Password must be at least 6 characters."
+                  return@Button
+                }
+                isLoading = true
+                val isCreate = emailMode == 1
                 scope.launch {
-                  val displayFallback = email.substringBefore('@').ifBlank { "Scholar" }
                   try {
-                    try {
-                      Firebase.auth.signInWithEmailAndPassword(email, password).await()
-                    } catch (_: Exception) {
-                      try {
-                        Firebase.auth.createUserWithEmailAndPassword(email, password).await()
-                      } catch (_: Exception) {
-                        prefsStore.saveLocalSession(email, displayFallback)
-                      }
-                    }
+                    val result =
+                        authenticateWithEmail(
+                            email = email,
+                            password = password,
+                            isCreateAccount = isCreate,
+                            prefsStore = prefsStore,
+                        )
                     isLoading = false
-                    onAuthSuccess()
-                  } catch (e: kotlinx.coroutines.CancellationException) {
+                    result
+                        .onSuccess { onAuthSuccess() }
+                        .onFailure { err ->
+                          errorMessage = err.message ?: "Authentication failed. Please try again."
+                        }
+                  } catch (e: CancellationException) {
                     throw e
-                  } catch (_: Exception) {
-                    prefsStore.saveLocalSession(email, displayFallback)
+                  } catch (e: Exception) {
                     isLoading = false
-                    onAuthSuccess()
+                    errorMessage = e.localizedMessage ?: "Authentication failed. Please try again."
                   }
                 }
               },
@@ -632,11 +690,14 @@ fun AuthScreen(
                   strokeWidth = 2.dp,
               )
             } else {
-              Text("Sign In or Register with Email", style = MaterialTheme.typography.labelLarge)
+              Text(
+                  text = if (emailMode == 0) "Sign In with Email" else "Create Account",
+                  style = MaterialTheme.typography.labelLarge,
+              )
             }
           }
           Spacer(modifier = Modifier.height(6.dp))
-          TextButton(onClick = { showEmailLogin = false }) {
+          TextButton(onClick = { showEmailLogin = false; errorMessage = null }) {
             Text("Prefer Google Sign-In")
           }
         } else {
@@ -697,13 +758,13 @@ fun AuthScreen(
               horizontalArrangement = Arrangement.SpaceEvenly,
           ) {
             TextButton(
-                onClick = { showMobileLogin = true },
+                onClick = { showMobileLogin = true; errorMessage = null },
                 modifier = Modifier.testTag("toggle_mobile_login_button"),
             ) {
               Text("Sign In with Mobile")
             }
             TextButton(
-                onClick = { showEmailLogin = true },
+                onClick = { showEmailLogin = true; errorMessage = null },
                 modifier = Modifier.testTag("toggle_email_login_button"),
             ) {
               Text("Sign In with Email")
@@ -742,6 +803,83 @@ fun AuthScreen(
         )
       }
     }
+  }
+}
+
+private suspend fun authenticateWithEmail(
+    email: String,
+    password: String,
+    isCreateAccount: Boolean,
+    prefsStore: LocalPrefsStore,
+): Result<Unit> {
+  // Check existing isolated local account first when signing in, in case Firebase Email Auth is off
+  return try {
+    if (isCreateAccount) {
+      Firebase.auth.createUserWithEmailAndPassword(email, password).await()
+    } else {
+      Firebase.auth.signInWithEmailAndPassword(email, password).await()
+    }
+    prefsStore.clearActiveSession()
+    Result.success(Unit)
+  } catch (e: CancellationException) {
+    throw e
+  } catch (e: FirebaseAuthUserCollisionException) {
+    Result.failure(
+        IllegalStateException("This email is already registered. Switch to Sign In.")
+    )
+  } catch (e: FirebaseAuthWeakPasswordException) {
+    Result.failure(
+        IllegalArgumentException("Password is too weak. Please use at least 6 characters.")
+    )
+  } catch (e: FirebaseAuthInvalidUserException) {
+    if (prefsStore.hasLocalEmailAccount(email)) {
+      authenticateLocalFallback(email, password, isCreateAccount = false, prefsStore = prefsStore)
+    } else {
+      Result.failure(
+          IllegalArgumentException(
+              "No account found for this email. Switch to Create Account to register."
+          )
+      )
+    }
+  } catch (e: FirebaseAuthInvalidCredentialsException) {
+    // If user previously used an isolated local account, allow verifying against it.
+    if (prefsStore.hasLocalEmailAccount(email)) {
+      authenticateLocalFallback(email, password, isCreateAccount = false, prefsStore = prefsStore)
+    } else {
+      Result.failure(
+          IllegalArgumentException("Incorrect email or password. Please check and try again.")
+      )
+    }
+  } catch (e: FirebaseNetworkException) {
+    authenticateLocalFallback(email, password, isCreateAccount, prefsStore)
+  } catch (e: FirebaseAuthException) {
+    if (e.errorCode == "ERROR_OPERATION_NOT_ALLOWED" ||
+        e.errorCode == "ERROR_NETWORK_REQUEST_FAILED") {
+      authenticateLocalFallback(email, password, isCreateAccount, prefsStore)
+    } else {
+      Log.w("Auth", "Email auth error code=${e.errorCode}: ${e.message}")
+      Result.failure(IllegalStateException(e.localizedMessage ?: "Sign in failed."))
+    }
+  } catch (e: Exception) {
+    Log.w("Auth", "Unexpected email auth error: ${e.message}")
+    authenticateLocalFallback(email, password, isCreateAccount, prefsStore)
+  }
+}
+
+private suspend fun authenticateLocalFallback(
+    email: String,
+    password: String,
+    isCreateAccount: Boolean,
+    prefsStore: LocalPrefsStore,
+): Result<Unit> {
+  return prefsStore.authenticateLocalEmailAccount(email, password, isCreateAccount).map {
+      (uid, displayName) ->
+    prefsStore.saveLocalSession(
+        userId = uid,
+        email = email,
+        displayName = displayName,
+        isGuest = false,
+    )
   }
 }
 
