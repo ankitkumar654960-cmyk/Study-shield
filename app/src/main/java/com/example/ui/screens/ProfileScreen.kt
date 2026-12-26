@@ -20,12 +20,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -93,6 +95,10 @@ fun ProfileScreen(
         newShieldPassword: String?,
     ) -> Unit,
     onSignOut: () -> Unit,
+    isCloudSignedIn: Boolean = true,
+    linkedProviders: Set<String> = emptySet(),
+    onLinkGoogle: () -> Unit = {},
+    onLinkEmailPassword: (password: String, confirmPassword: String, onDone: (String?) -> Unit) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier,
 ) {
   val profile = (profileState as? UiState.Success)?.data
@@ -132,6 +138,10 @@ fun ProfileScreen(
         mutableStateOf(pii?.totpSecret?.ifBlank { SecurityUtils.generateTotpSecret() } ?: SecurityUtils.generateTotpSecret())
       }
   var newShieldPassword by remember { mutableStateOf("") }
+  var showLinkPasswordDialog by remember { mutableStateOf(false) }
+  var linkPassword by remember { mutableStateOf("") }
+  var linkPasswordConfirm by remember { mutableStateOf("") }
+  var linkPasswordError by remember { mutableStateOf<String?>(null) }
 
   var liveOtp by remember(totpSecret) { mutableStateOf(SecurityUtils.generateTotpCode(totpSecret)) }
   var otpCountdown by remember { mutableIntStateOf(SecurityUtils.secondsRemainingInTotpWindow()) }
@@ -159,7 +169,9 @@ fun ProfileScreen(
       ) {
         Text("Profile & Security", style = MaterialTheme.typography.headlineMedium)
         Surface(
-            color = MaterialTheme.colorScheme.primaryContainer,
+            color =
+                if (isCloudSignedIn) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.secondaryContainer,
             shape = RoundedCornerShape(999.dp),
         ) {
           Row(
@@ -167,13 +179,18 @@ fun ProfileScreen(
               verticalAlignment = Alignment.CenterVertically,
           ) {
             Icon(
-                Icons.Filled.CloudDone,
+                imageVector = if (isCloudSignedIn) Icons.Filled.CloudDone else Icons.Filled.CloudOff,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
+                tint =
+                    if (isCloudSignedIn) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSecondaryContainer,
                 modifier = Modifier.size(16.dp),
             )
             Spacer(modifier = Modifier.width(4.dp))
-            Text("Multi-Device Sync", style = MaterialTheme.typography.labelSmall)
+            Text(
+                text = if (isCloudSignedIn) "Multi-Device Sync" else "Offline Guest",
+                style = MaterialTheme.typography.labelSmall,
+            )
           }
         }
       }
@@ -467,6 +484,56 @@ fun ProfileScreen(
             Spacer(modifier = Modifier.width(8.dp))
             Text("Save Security & 2FA")
           }
+
+          if (isCloudSignedIn) {
+            val hasGoogle = "google.com" in linkedProviders
+            val hasPassword = "password" in linkedProviders
+            Spacer(modifier = Modifier.height(4.dp))
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                  modifier = Modifier.padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text("Linked Sign-In Methods", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text =
+                        "Both linked methods open the exact same cloud account ($userEmailFallback).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  FilterChip(
+                      selected = hasGoogle,
+                      onClick = { if (!hasGoogle) onLinkGoogle() },
+                      label = { Text(if (hasGoogle) "Google Linked ✓" else "Link Google") },
+                      modifier = Modifier.testTag("link_google_provider_chip"),
+                  )
+                  FilterChip(
+                      selected = hasPassword,
+                      onClick = {
+                        if (!hasPassword) {
+                          linkPassword = ""
+                          linkPasswordConfirm = ""
+                          linkPasswordError = null
+                          showLinkPasswordDialog = true
+                        }
+                      },
+                      label = {
+                        Text(if (hasPassword) "Email/Password Linked ✓" else "Link Password")
+                      },
+                      modifier = Modifier.testTag("link_password_provider_chip"),
+                  )
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -484,5 +551,73 @@ fun ProfileScreen(
         Text("Sign Out")
       }
     }
+  }
+
+  if (showLinkPasswordDialog) {
+    AlertDialog(
+        onDismissRequest = { showLinkPasswordDialog = false },
+        title = { Text("Link Email & Password") },
+        text = {
+          Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                text =
+                    "Set a password for $userEmailFallback so you can sign in with either Google or Email & Password using the same account.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            OutlinedTextField(
+                value = linkPassword,
+                onValueChange = {
+                  linkPassword = it
+                  linkPasswordError = null
+                },
+                label = { Text("New Password (Min 6 chars)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth().testTag("profile_link_password_input"),
+            )
+            OutlinedTextField(
+                value = linkPasswordConfirm,
+                onValueChange = {
+                  linkPasswordConfirm = it
+                  linkPasswordError = null
+                },
+                label = { Text("Confirm Password") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth().testTag("profile_link_password_confirm_input"),
+            )
+            if (linkPasswordError != null) {
+              Text(
+                  text = linkPasswordError ?: "",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.error,
+              )
+            }
+          }
+        },
+        confirmButton = {
+          Button(
+              modifier = Modifier.testTag("confirm_profile_link_password_button"),
+              onClick = {
+                onLinkEmailPassword(linkPassword, linkPasswordConfirm) { errorMsg ->
+                  if (errorMsg == null) {
+                    showLinkPasswordDialog = false
+                  } else {
+                    linkPasswordError = errorMsg
+                  }
+                }
+              },
+          ) {
+            Text("Link Password")
+          }
+        },
+        dismissButton = {
+          OutlinedButton(onClick = { showLinkPasswordDialog = false }) {
+            Text("Cancel")
+          }
+        },
+    )
   }
 }

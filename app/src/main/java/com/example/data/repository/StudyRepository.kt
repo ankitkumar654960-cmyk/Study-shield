@@ -51,11 +51,7 @@ class StudyRepository(
   )
 
   private fun isLocalOnlyUser(userId: String): Boolean {
-    return userId == LocalPrefsStore.GUEST_UID ||
-        userId.startsWith("local_email_") ||
-        userId.startsWith("local_phone_") ||
-        auth.currentUser == null ||
-        auth.currentUser?.uid != userId
+    return userId == LocalPrefsStore.GUEST_UID
   }
 
   private fun requireUserId(explicitUserId: String? = null): String {
@@ -91,6 +87,12 @@ class StudyRepository(
   private fun piiFlow(userId: String): MutableStateFlow<UserSecurityPii> =
       userPii.getOrPut(userId) { MutableStateFlow(UserSecurityPii(userId = userId)) }
 
+  private fun pendingExamIdsFlow(userId: String): MutableStateFlow<Set<String>> =
+      pendingExamIds.getOrPut(userId) { MutableStateFlow(emptySet()) }
+
+  private fun pendingSessionIdsFlow(userId: String): MutableStateFlow<Set<String>> =
+      pendingSessionIds.getOrPut(userId) { MutableStateFlow(emptySet()) }
+
   private suspend fun ensureHydrated(userId: String, fallbackEmail: String = "") {
     val store = prefsStore ?: return
     if (hydratedUsers.contains(userId)) return
@@ -109,6 +111,8 @@ class StudyRepository(
           (savedSessions + current).distinctBy { it.id }
         }
       }
+      pendingExamIdsFlow(userId).value = store.loadPendingSyncExamIds(userId)
+      pendingSessionIdsFlow(userId).value = store.loadPendingSyncSessionIds(userId)
       piiFlow(userId).value = store.loadLocalSecurityPii(userId, fallbackEmail)
       hydratedUsers.add(userId)
     }
@@ -218,7 +222,25 @@ class StudyRepository(
             .collection("study_sessions")
             .snapshots()
             .map { snapshot ->
-              snapshot.toObjects(StudySession::class.java, ServerTimestampBehavior.ESTIMATE)
+              val remote =
+                  snapshot.toObjects(StudySession::class.java, ServerTimestampBehavior.ESTIMATE)
+              val remainingPending =
+                  pendingSessionIdsFlow(userId).value - remote.map { it.id }.toSet()
+              if (remainingPending != pendingSessionIdsFlow(userId).value) {
+                pendingSessionIdsFlow(userId).value = remainingPending
+                prefsStore?.savePendingSyncSessionIds(userId, remainingPending)
+              }
+              val merged =
+                  CloudSyncPolicy.mergeRemoteWithPendingLocal(
+                          remote = remote,
+                          local = sessionsFlow(userId).value,
+                          pendingIds = remainingPending,
+                          idSelector = { it.id },
+                      )
+                      .sortedByDescending { it.createdAt?.seconds ?: 0L }
+              sessionsFlow(userId).value = merged
+              prefsStore?.saveLocalSessions(userId, merged)
+              merged
             }
             .catch { error ->
               val firestoreError =
@@ -226,15 +248,26 @@ class StudyRepository(
                       .filterIsInstance<FirebaseFirestoreException>()
                       .firstOrNull()
               if (firestoreError == null && error is CancellationException) throw error
+              if (firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                  firestoreError?.code == FirebaseFirestoreException.Code.UNAUTHENTICATED) {
+                unwrapAndLog(error, OperationType.LIST, path, userId)
+              }
               (firestoreError ?: (error as? Exception))?.let {
                 handleFirestoreError(it, OperationType.LIST, path)
               }
-              emit(emptyList())
+              emit(sessionsFlow(userId).value)
             }
     emitAll(
-        combine(remoteFlow, sessionsFlow(userId)) { remote, local ->
-          (remote + local.filter { it.userId == userId })
-              .distinctBy { it.id }
+        combine(remoteFlow, sessionsFlow(userId), pendingSessionIdsFlow(userId)) {
+            remote,
+            local,
+            pending ->
+          CloudSyncPolicy.mergeRemoteWithPendingLocal(
+                  remote = remote,
+                  local = local,
+                  pendingIds = pending,
+                  idSelector = { it.id },
+              )
               .sortedByDescending { it.createdAt?.seconds ?: 0L }
         }
     )
@@ -257,7 +290,25 @@ class StudyRepository(
             .collection("exams")
             .snapshots()
             .map { snapshot ->
-              snapshot.toObjects(ExamReminder::class.java, ServerTimestampBehavior.ESTIMATE)
+              val remote =
+                  snapshot.toObjects(ExamReminder::class.java, ServerTimestampBehavior.ESTIMATE)
+              val remainingPending =
+                  pendingExamIdsFlow(userId).value - remote.map { it.id }.toSet()
+              if (remainingPending != pendingExamIdsFlow(userId).value) {
+                pendingExamIdsFlow(userId).value = remainingPending
+                prefsStore?.savePendingSyncExamIds(userId, remainingPending)
+              }
+              val merged =
+                  CloudSyncPolicy.mergeRemoteWithPendingLocal(
+                          remote = remote,
+                          local = examsFlow(userId).value,
+                          pendingIds = remainingPending,
+                          idSelector = { it.id },
+                      )
+                      .sortedBy { it.examDateMillis }
+              examsFlow(userId).value = merged
+              prefsStore?.saveLocalExams(userId, merged)
+              merged
             }
             .catch { error ->
               val firestoreError =
@@ -265,15 +316,26 @@ class StudyRepository(
                       .filterIsInstance<FirebaseFirestoreException>()
                       .firstOrNull()
               if (firestoreError == null && error is CancellationException) throw error
+              if (firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                  firestoreError?.code == FirebaseFirestoreException.Code.UNAUTHENTICATED) {
+                unwrapAndLog(error, OperationType.LIST, path, userId)
+              }
               (firestoreError ?: (error as? Exception))?.let {
                 handleFirestoreError(it, OperationType.LIST, path)
               }
-              emit(emptyList())
+              emit(examsFlow(userId).value.sortedBy { it.examDateMillis })
             }
     emitAll(
-        combine(remoteFlow, examsFlow(userId)) { remote, local ->
-          (remote + local.filter { it.userId == userId })
-              .distinctBy { it.id }
+        combine(remoteFlow, examsFlow(userId), pendingExamIdsFlow(userId)) {
+            remote,
+            local,
+            pending ->
+          CloudSyncPolicy.mergeRemoteWithPendingLocal(
+                  remote = remote,
+                  local = local,
+                  pendingIds = pending,
+                  idSelector = { it.id },
+              )
               .sortedBy { it.examDateMillis }
         }
     )
@@ -328,40 +390,79 @@ class StudyRepository(
     val profileRef = db.collection("users").document(userId)
     val piiRef = profileRef.collection("private").document("security")
     val leaderboardRef = db.collection("leaderboard").document(userId)
+    val examsRef = profileRef.collection("exams")
+    val sessionsRef = profileRef.collection("study_sessions")
 
     return try {
       val profileSnap = profileRef.get().await()
-      if (!profileSnap.exists()) {
+      val cloudProfileExists = profileSnap.exists()
+
+      val store = prefsStore
+      val migrationDone = store?.isCloudMigrationCompleted(userId) ?: true
+      val legacyData =
+          if (!migrationDone && store != null) {
+            store.loadLegacyDataForMigration(email = safeEmail, excludeUid = userId)
+          } else {
+            null
+          }
+
+      val seedProfile =
+          if (CloudSyncPolicy.shouldSeedProfileFromLocal(cloudProfileExists, legacyData?.profile)) {
+            legacyData?.profile
+          } else {
+            null
+          }
+
+      if (!cloudProfileExists) {
+        val initialDisplayName =
+            seedProfile?.displayName?.trim()?.takeIf { it.isNotBlank() && it != "Scholar" }
+                ?: safeName
         val profilePayload =
-            mapOf(
+            mutableMapOf<String, Any>(
                 "userId" to userId,
-                "displayName" to safeName,
-                "avatarPreset" to "owl",
-                "weeklyGoalMinutes" to 600L,
-                "pomodoroFocusMinutes" to 25L,
-                "pomodoroBreakMinutes" to 5L,
-                "totalXp" to 0L,
-                "weeklyXp" to 0L,
-                "streakDays" to 1L,
-                "blockedPackages" to UserProfile.DEFAULT_BLOCKED_PACKAGES,
-                "shareOnLeaderboard" to true,
-                "twoFactorEnabled" to false,
-                "hasShieldPassword" to false,
+                "displayName" to initialDisplayName.take(50),
+                "avatarPreset" to (seedProfile?.avatarPreset?.ifBlank { "owl" }?.take(500) ?: "owl"),
+                "weeklyGoalMinutes" to (seedProfile?.weeklyGoalMinutes?.coerceIn(30L, 5000L) ?: 600L),
+                "pomodoroFocusMinutes" to (seedProfile?.pomodoroFocusMinutes?.coerceIn(5L, 120L) ?: 25L),
+                "pomodoroBreakMinutes" to (seedProfile?.pomodoroBreakMinutes?.coerceIn(1L, 30L) ?: 5L),
+                "totalXp" to (seedProfile?.totalXp?.coerceIn(0L, 10_000_000L) ?: 0L),
+                "weeklyXp" to (seedProfile?.weeklyXp?.coerceIn(0L, 1_000_000L) ?: 0L),
+                "streakDays" to (seedProfile?.streakDays?.coerceIn(1L, 3650L) ?: 1L),
+                "blockedPackages" to
+                    (seedProfile?.blockedPackages?.ifEmpty { UserProfile.DEFAULT_BLOCKED_PACKAGES }
+                        ?: UserProfile.DEFAULT_BLOCKED_PACKAGES)
+                        .take(30),
+                "shareOnLeaderboard" to (seedProfile?.shareOnLeaderboard ?: true),
+                "twoFactorEnabled" to (seedProfile?.twoFactorEnabled ?: false),
+                "hasShieldPassword" to (seedProfile?.hasShieldPassword ?: false),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),
             )
+        if (!seedProfile?.firstName.isNullOrBlank()) {
+          profilePayload["firstName"] = seedProfile!!.firstName.trim().take(40)
+        }
+        if (!seedProfile?.lastName.isNullOrBlank()) {
+          profilePayload["lastName"] = seedProfile!!.lastName.trim().take(40)
+        }
+        if (!seedProfile?.dateOfBirth.isNullOrBlank()) {
+          profilePayload["dateOfBirth"] = seedProfile!!.dateOfBirth.trim().take(20)
+        }
+        if (!seedProfile?.studentClass.isNullOrBlank()) {
+          profilePayload["studentClass"] = seedProfile!!.studentClass.trim().take(50)
+        }
         profileRef.set(profilePayload).await()
       }
 
       val piiSnap = piiRef.get().await()
       if (!piiSnap.exists()) {
+        val legacyPii = if (seedProfile != null) legacyData?.pii else null
         val piiPayload =
             mapOf(
                 "userId" to userId,
-                "email" to safeEmail,
-                "phoneNumber" to "",
-                "totpSecret" to "",
-                "shieldPasswordHash" to "",
+                "email" to (legacyPii?.email?.ifBlank { safeEmail } ?: safeEmail).take(120),
+                "phoneNumber" to (legacyPii?.phoneNumber?.take(30) ?: ""),
+                "totpSecret" to (legacyPii?.totpSecret?.take(64) ?: ""),
+                "shieldPasswordHash" to (legacyPii?.shieldPasswordHash?.take(128) ?: ""),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),
             )
@@ -370,28 +471,201 @@ class StudyRepository(
 
       val lbSnap = leaderboardRef.get().await()
       if (!lbSnap.exists()) {
+        val totalXp = (seedProfile?.totalXp ?: 0L).coerceIn(0L, 10_000_000L)
+        val weeklyXp = (seedProfile?.weeklyXp ?: 0L).coerceIn(0L, 1_000_000L)
+        val streak = (seedProfile?.streakDays ?: 1L).coerceIn(1L, 3650L)
+        val level = ((totalXp / 500L) + 1L).coerceIn(1L, 100L)
+        val lbDisplay =
+            seedProfile?.displayName?.trim()?.takeIf { it.isNotBlank() && it != "Scholar" }
+                ?: safeName
         val lbPayload =
             mapOf(
                 "userId" to userId,
-                "displayName" to safeName,
-                "avatarPreset" to "owl",
-                "totalXp" to 0L,
-                "weeklyXp" to 0L,
+                "displayName" to lbDisplay.take(50),
+                "avatarPreset" to (seedProfile?.avatarPreset?.ifBlank { "owl" }?.take(500) ?: "owl"),
+                "totalXp" to totalXp,
+                "weeklyXp" to weeklyXp,
                 "weeklyStudyMinutes" to 0L,
-                "streakDays" to 1L,
-                "level" to 1L,
-                "isPublic" to true,
+                "streakDays" to streak,
+                "level" to level,
+                "isPublic" to (seedProfile?.shareOnLeaderboard ?: true),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),
             )
         leaderboardRef.set(lbPayload).await()
       }
+
+      // Safely merge missing legacy exams/sessions ONLY ONCE without duplicating or overwriting cloud data.
+      if (!migrationDone && store != null) {
+        if (legacyData != null && (legacyData.exams.isNotEmpty() || legacyData.sessions.isNotEmpty())) {
+          val cloudExams =
+              examsRef.get().await().toObjects(ExamReminder::class.java, ServerTimestampBehavior.ESTIMATE)
+          val missingExams = CloudSyncPolicy.findMissingLocalExams(cloudExams, legacyData.exams)
+          for (exam in missingExams) {
+            val docId = CloudSyncPolicy.safeDocId("mig_${exam.id}", "exam")
+            examsRef
+                .document(docId)
+                .set(
+                    mapOf(
+                        "userId" to userId,
+                        "title" to exam.title.trim().ifBlank { "Upcoming Task" }.take(80),
+                        "subject" to exam.subject.trim().ifBlank { "General" }.take(60),
+                        "chapter" to exam.chapter.trim().take(80),
+                        "lectureName" to exam.lectureName.trim().take(80),
+                        "lectureUrl" to StudyUrlUtils.normalizeUrl(exam.lectureUrl).take(300),
+                        "examDateMillis" to exam.examDateMillis.coerceAtLeast(1L),
+                        "targetHours" to exam.targetHours.coerceIn(1L, 500L),
+                        "completedHours" to exam.completedHours.coerceIn(0.0, 500.0),
+                        "reminderMinutesBefore" to exam.reminderMinutesBefore.coerceIn(0L, 10080L),
+                        "priority" to exam.priority.takeIf {
+                          it in setOf(ExamReminder.PRIORITY_HIGH, ExamReminder.PRIORITY_MEDIUM, ExamReminder.PRIORITY_LOW)
+                        }.orEmpty().ifBlank { ExamReminder.PRIORITY_HIGH },
+                        "completed" to exam.completed,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                )
+                .await()
+          }
+
+          val cloudSessions =
+              sessionsRef.get().await().toObjects(StudySession::class.java, ServerTimestampBehavior.ESTIMATE)
+          val missingSessions =
+              CloudSyncPolicy.findMissingLocalSessions(cloudSessions, legacyData.sessions)
+          for (session in missingSessions) {
+            if (session.sessionDate.length != 10) continue
+            val docId = CloudSyncPolicy.safeDocId("mig_${session.id}", "session")
+            sessionsRef
+                .document(docId)
+                .set(
+                    mapOf(
+                        "userId" to userId,
+                        "subject" to session.subject.trim().ifBlank { "General Study" }.take(60),
+                        "durationMinutes" to session.durationMinutes.coerceIn(1L, 720L),
+                        "xpEarned" to session.xpEarned.coerceIn(0L, 50000L),
+                        "mode" to session.mode.takeIf {
+                          it in setOf(StudySession.MODE_POMODORO, StudySession.MODE_DEEP_FOCUS, StudySession.MODE_MANUAL)
+                        }.orEmpty().ifBlank { StudySession.MODE_MANUAL },
+                        "shieldEnabled" to session.shieldEnabled,
+                        "notes" to session.notes.trim().take(300),
+                        "sessionDate" to session.sessionDate,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                )
+                .await()
+          }
+        }
+        store.markCloudMigrationCompleted(userId)
+      }
+
+      flushPendingSync(userId)
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.WRITE, profileRef.path)
       Result.failure(e)
+    }
+  }
+
+  /**
+   * Automatically uploads any offline-created exams/sessions queued in pending sync sets.
+   * Uses deterministic document IDs so retries are strictly idempotent across devices.
+   */
+  suspend fun flushPendingSync(userId: String = requireUserId()) {
+    if (isLocalOnlyUser(userId) || auth.currentUser?.uid != userId) return
+    val store = prefsStore ?: return
+    ensureHydrated(userId)
+
+    val pendingExams = pendingExamIdsFlow(userId).value.toSet()
+    if (pendingExams.isNotEmpty()) {
+      val localExams = examsFlow(userId).value.associateBy { it.id }
+      val stillPending = pendingExams.toMutableSet()
+      val examsRef = db.collection("users").document(userId).collection("exams")
+      for (id in pendingExams) {
+        val exam = localExams[id]
+        if (exam == null) {
+          stillPending.remove(id)
+          continue
+        }
+        try {
+          val docId = CloudSyncPolicy.safeDocId(id, "exam")
+          examsRef
+              .document(docId)
+              .set(
+                  mapOf(
+                      "userId" to userId,
+                      "title" to exam.title.trim().ifBlank { "Upcoming Task" }.take(80),
+                      "subject" to exam.subject.trim().ifBlank { "General" }.take(60),
+                      "chapter" to exam.chapter.trim().take(80),
+                      "lectureName" to exam.lectureName.trim().take(80),
+                      "lectureUrl" to StudyUrlUtils.normalizeUrl(exam.lectureUrl).take(300),
+                      "examDateMillis" to exam.examDateMillis.coerceAtLeast(1L),
+                      "targetHours" to exam.targetHours.coerceIn(1L, 500L),
+                      "completedHours" to exam.completedHours.coerceIn(0.0, 500.0),
+                      "reminderMinutesBefore" to exam.reminderMinutesBefore.coerceIn(0L, 10080L),
+                      "priority" to exam.priority.takeIf {
+                        it in setOf(ExamReminder.PRIORITY_HIGH, ExamReminder.PRIORITY_MEDIUM, ExamReminder.PRIORITY_LOW)
+                      }.orEmpty().ifBlank { ExamReminder.PRIORITY_HIGH },
+                      "completed" to exam.completed,
+                      "createdAt" to FieldValue.serverTimestamp(),
+                      "updatedAt" to FieldValue.serverTimestamp(),
+                  )
+              )
+              .await()
+          stillPending.remove(id)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.w("StudyRepository", "Pending exam $id sync deferred: ${e.message}")
+        }
+      }
+      pendingExamIdsFlow(userId).value = stillPending
+      store.savePendingSyncExamIds(userId, stillPending)
+    }
+
+    val pendingSessions = pendingSessionIdsFlow(userId).value.toSet()
+    if (pendingSessions.isNotEmpty()) {
+      val localSessions = sessionsFlow(userId).value.associateBy { it.id }
+      val stillPending = pendingSessions.toMutableSet()
+      val sessionsRef = db.collection("users").document(userId).collection("study_sessions")
+      for (id in pendingSessions) {
+        val session = localSessions[id]
+        if (session == null || session.sessionDate.length != 10) {
+          stillPending.remove(id)
+          continue
+        }
+        try {
+          val docId = CloudSyncPolicy.safeDocId(id, "session")
+          sessionsRef
+              .document(docId)
+              .set(
+                  mapOf(
+                      "userId" to userId,
+                      "subject" to session.subject.trim().ifBlank { "General Study" }.take(60),
+                      "durationMinutes" to session.durationMinutes.coerceIn(1L, 720L),
+                      "xpEarned" to session.xpEarned.coerceIn(0L, 50000L),
+                      "mode" to session.mode.takeIf {
+                        it in setOf(StudySession.MODE_POMODORO, StudySession.MODE_DEEP_FOCUS, StudySession.MODE_MANUAL)
+                      }.orEmpty().ifBlank { StudySession.MODE_MANUAL },
+                      "shieldEnabled" to session.shieldEnabled,
+                      "notes" to session.notes.trim().take(300),
+                      "sessionDate" to session.sessionDate,
+                      "createdAt" to FieldValue.serverTimestamp(),
+                      "updatedAt" to FieldValue.serverTimestamp(),
+                  )
+              )
+              .await()
+          stillPending.remove(id)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.w("StudyRepository", "Pending session $id sync deferred: ${e.message}")
+        }
+      }
+      pendingSessionIdsFlow(userId).value = stillPending
+      store.savePendingSyncSessionIds(userId, stillPending)
     }
   }
 
@@ -513,7 +787,7 @@ class StudyRepository(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.UPDATE, profileRef.path)
-      Result.success(Unit)
+      Result.failure(e)
     }
   }
 
@@ -606,7 +880,7 @@ class StudyRepository(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.UPDATE, piiRef.path)
-      Result.success(Unit)
+      Result.failure(e)
     }
   }
 
@@ -663,7 +937,7 @@ class StudyRepository(
       return Result.success(localId)
     }
 
-    val sessionRef = db.collection("users").document(userId).collection("study_sessions").document()
+    val sessionRef = db.collection("users").document(userId).collection("study_sessions").document(localId)
     val profileRef = db.collection("users").document(userId)
     val leaderboardRef = db.collection("leaderboard").document(userId)
 
@@ -685,48 +959,69 @@ class StudyRepository(
       sessionRef.set(payload).await()
 
       try {
-        val newWeeklyMinutes = (currentWeeklyMinutes + safeMinutes).coerceAtMost(10080L)
-        val newLevel = ((newTotalXp / 500L) + 1L).coerceIn(1L, 100L)
+        // Atomic transaction prevents multi-device lost updates on XP and weekly study minutes.
+        db.runTransaction { tx ->
+          val profileSnap = tx.get(profileRef)
+          val lbSnap = tx.get(leaderboardRef)
 
-        val profileSnap = profileRef.get().await()
-        if (profileSnap.exists()) {
-          profileRef
-              .update(
-                  mapOf(
-                      "totalXp" to newTotalXp,
-                      "weeklyXp" to newWeeklyXp,
-                      "streakDays" to streakDays.coerceAtLeast(1L),
-                      "updatedAt" to FieldValue.serverTimestamp(),
-                  )
-              )
-              .await()
-        }
+          val baseTotalXp = if (profileSnap.exists()) profileSnap.getLong("totalXp") ?: 0L else currentTotalXp
+          val baseWeeklyXp = if (profileSnap.exists()) profileSnap.getLong("weeklyXp") ?: 0L else currentWeeklyXp
+          val txTotalXp = (baseTotalXp + xpEarned).coerceAtMost(10_000_000L)
+          val txWeeklyXp = (baseWeeklyXp + xpEarned).coerceAtMost(1_000_000L)
+          val txStreak =
+              maxOf(
+                  streakDays.coerceAtLeast(1L),
+                  if (profileSnap.exists()) profileSnap.getLong("streakDays") ?: 1L else 1L,
+              ).coerceAtMost(3650L)
 
-        val lbSnap = leaderboardRef.get().await()
-        if (lbSnap.exists()) {
-          leaderboardRef
-              .update(
-                  mapOf(
-                      "totalXp" to newTotalXp,
-                      "weeklyXp" to newWeeklyXp,
-                      "weeklyStudyMinutes" to newWeeklyMinutes,
-                      "streakDays" to streakDays.coerceAtLeast(1L),
-                      "level" to newLevel,
-                      "updatedAt" to FieldValue.serverTimestamp(),
-                  )
-              )
-              .await()
-        }
-      } catch (_: Exception) {
-        // Non-fatal profile/leaderboard update catch
+          if (profileSnap.exists()) {
+            tx.update(
+                profileRef,
+                mapOf(
+                    "totalXp" to txTotalXp,
+                    "weeklyXp" to txWeeklyXp,
+                    "streakDays" to txStreak,
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                ),
+            )
+          }
+
+          if (lbSnap.exists()) {
+            val baseMinutes = lbSnap.getLong("weeklyStudyMinutes") ?: currentWeeklyMinutes
+            val txWeeklyMinutes = (baseMinutes + safeMinutes).coerceAtMost(10080L)
+            val txLevel = ((txTotalXp / 500L) + 1L).coerceIn(1L, 100L)
+            tx.update(
+                leaderboardRef,
+                mapOf(
+                    "totalXp" to txTotalXp,
+                    "weeklyXp" to txWeeklyXp,
+                    "weeklyStudyMinutes" to txWeeklyMinutes,
+                    "streakDays" to txStreak,
+                    "level" to txLevel,
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                ),
+            )
+          }
+          null
+        }.await()
+      } catch (txErr: Exception) {
+        Log.w("StudyRepository", "Atomic XP transaction deferred: ${txErr.message}")
       }
 
+      val remainingPending = pendingSessionIdsFlow(userId).value - localId
+      if (remainingPending != pendingSessionIdsFlow(userId).value) {
+        pendingSessionIdsFlow(userId).value = remainingPending
+        prefsStore?.savePendingSyncSessionIds(userId, remainingPending)
+      }
       Result.success(sessionRef.id)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      Log.w("StudyRepository", "Remote session sync failed, session kept locally: ${e.message}")
-      Result.success(localId)
+      val updatedPending = pendingSessionIdsFlow(userId).value + localId
+      pendingSessionIdsFlow(userId).value = updatedPending
+      prefsStore?.savePendingSyncSessionIds(userId, updatedPending)
+      Log.w("StudyRepository", "Remote session sync failed, queued for retry: ${e.message}")
+      Result.failure(e)
     }
   }
 
@@ -787,7 +1082,7 @@ class StudyRepository(
       return Result.success(localId)
     }
 
-    val examRef = db.collection("users").document(userId).collection("exams").document()
+    val examRef = db.collection("users").document(userId).collection("exams").document(localId)
     val payload =
         mapOf(
             "userId" to userId,
@@ -816,7 +1111,10 @@ class StudyRepository(
         (listOf(localExam) + current).distinctBy { it.id }.sortedBy { it.examDateMillis }
       }
       prefsStore?.saveLocalExams(userId, examsFlow(userId).value)
-      Result.success(localId)
+      val pending = pendingExamIdsFlow(userId).value + localId
+      pendingExamIdsFlow(userId).value = pending
+      prefsStore?.savePendingSyncExamIds(userId, pending)
+      Result.failure(e)
     }
   }
 
@@ -829,7 +1127,8 @@ class StudyRepository(
     require(examId.isNotBlank()) { "Exam ID must not be blank" }
     val safeHours = completedHours.coerceIn(0.0, 500.0)
     ensureHydrated(userId)
-    val isLocalOnly = isLocalOnlyUser(userId) || examId.startsWith("exam_")
+    val isPendingOnly = examId in pendingExamIdsFlow(userId).value
+    val isLocalOnly = isLocalOnlyUser(userId) || isPendingOnly
     if (examsFlow(userId).value.any { it.id == examId } || isLocalOnly) {
       examsFlow(userId).update { list ->
         list.map { exam ->
@@ -866,10 +1165,16 @@ class StudyRepository(
   ): Result<Unit> {
     require(examId.isNotBlank()) { "Exam ID must not be blank" }
     ensureHydrated(userId)
-    val isLocalOnly = isLocalOnlyUser(userId) || examId.startsWith("exam_")
+    val isPendingOnly = examId in pendingExamIdsFlow(userId).value
+    val isLocalOnly = isLocalOnlyUser(userId) || isPendingOnly
     if (examsFlow(userId).value.any { it.id == examId } || isLocalOnly) {
       examsFlow(userId).update { list -> list.filterNot { it.id == examId } }
       prefsStore?.saveLocalExams(userId, examsFlow(userId).value)
+      if (isPendingOnly) {
+        val next = pendingExamIdsFlow(userId).value - examId
+        pendingExamIdsFlow(userId).value = next
+        prefsStore?.savePendingSyncExamIds(userId, next)
+      }
       if (isLocalOnly) return Result.success(Unit)
     }
     val examRef = db.collection("users").document(userId).collection("exams").document(examId)
@@ -915,6 +1220,8 @@ class StudyRepository(
     private val userExams = ConcurrentHashMap<String, MutableStateFlow<List<ExamReminder>>>()
     private val userSessions = ConcurrentHashMap<String, MutableStateFlow<List<StudySession>>>()
     private val userPii = ConcurrentHashMap<String, MutableStateFlow<UserSecurityPii>>()
+    private val pendingExamIds = ConcurrentHashMap<String, MutableStateFlow<Set<String>>>()
+    private val pendingSessionIds = ConcurrentHashMap<String, MutableStateFlow<Set<String>>>()
     private val hydratedUsers = ConcurrentHashMap.newKeySet<String>()
     private val hydrateMutex = Mutex()
   }

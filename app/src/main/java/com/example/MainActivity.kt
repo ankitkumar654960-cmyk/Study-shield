@@ -60,6 +60,8 @@ import com.example.service.StudyShieldAccessibilityService
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.OnboardingProfileScreen
 import com.example.ui.auth.TwoFactorVerificationScreen
+import com.example.ui.auth.linkEmailPasswordToCurrentUser
+import com.example.ui.auth.linkGoogleAccountToCurrentUser
 import com.example.ui.auth.signOutUser
 import com.example.ui.components.BlockedAppInterceptDialog
 import com.example.ui.components.ShieldExitPasswordDialog
@@ -212,6 +214,12 @@ fun AppRoot(
     return
   }
 
+  LaunchedEffect(user?.uid) {
+    if (user != null) {
+      prefsStore.clearActiveSession()
+    }
+  }
+
   val activeLocalUid = localSession?.activeLocalUid
   if (user == null && activeLocalUid.isNullOrBlank()) {
     AuthScreen(onAuthSuccess = {})
@@ -231,6 +239,7 @@ fun AppRoot(
           currentUserId = uid,
           userEmail = email,
           userDisplayName = name,
+          isCloudSignedIn = user != null,
           blockedAppFromIntent = blockedAppFromIntent,
           openPasswordExitFromIntent = openPasswordExitFromIntent,
           onClearBlockedIntent = onClearBlockedIntent,
@@ -245,6 +254,7 @@ fun AuthenticatedStudyApp(
     currentUserId: String,
     userEmail: String,
     userDisplayName: String,
+    isCloudSignedIn: Boolean,
     blockedAppFromIntent: String?,
     openPasswordExitFromIntent: Boolean,
     onClearBlockedIntent: () -> Unit,
@@ -253,6 +263,15 @@ fun AuthenticatedStudyApp(
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val credentialManager = remember { CredentialManager.create(context) }
+  var providerRevision by remember { mutableStateOf(0) }
+  val linkedProviders =
+      remember(currentUserId, providerRevision, isCloudSignedIn) {
+        if (isCloudSignedIn) {
+          Firebase.auth.currentUser?.providerData?.map { it.providerId }?.toSet().orEmpty()
+        } else {
+          emptySet()
+        }
+      }
 
   val viewModel: StudyViewModel =
       viewModel(
@@ -500,6 +519,35 @@ fun AuthenticatedStudyApp(
                     securityPiiState = securityPiiState,
                     themePreference = themePref,
                     userEmailFallback = userEmail,
+                    isCloudSignedIn = isCloudSignedIn,
+                    linkedProviders = linkedProviders,
+                    onLinkGoogle = {
+                      linkGoogleAccountToCurrentUser(
+                          context = context,
+                          credentialManager = credentialManager,
+                          scope = scope,
+                          onSuccess = { msg ->
+                            providerRevision++
+                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                          },
+                          onError = { msg ->
+                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                          },
+                      )
+                    },
+                    onLinkEmailPassword = { pw, confirmPw, onDone ->
+                      linkEmailPasswordToCurrentUser(
+                          password = pw,
+                          confirmPassword = confirmPw,
+                          scope = scope,
+                          onSuccess = { msg ->
+                            providerRevision++
+                            onDone(null)
+                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                          },
+                          onError = { err -> onDone(err) },
+                      )
+                    },
                     onChangeTheme = { pref -> viewModel.setThemePreference(pref) },
                     onSavePreferences = { name, avatar, goal, focus, breakM, pkgs, share ->
                       viewModel.saveProfilePreferences(name, avatar, goal, focus, breakM, pkgs, share)

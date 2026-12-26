@@ -459,9 +459,14 @@ class StudyViewModel(
               streakDays = (profile?.streakDays ?: 0L).coerceAtLeast(1L),
               userId = currentUserId,
           )
+      val isGuest = currentUserId == LocalPrefsStore.GUEST_UID
       _actionStatus.value =
-          if (result.isSuccess) "Study session logged & synced (+XP)!"
-          else "Failed to log session: ${result.exceptionOrNull()?.localizedMessage}"
+          when {
+            result.isSuccess && isGuest -> "Study session saved on this device (Guest mode)."
+            result.isSuccess -> "Study session logged & synced (+XP)!"
+            else ->
+                "Session saved offline; will auto-sync when online (${result.exceptionOrNull()?.localizedMessage ?: "sync error"})."
+          }
     }
   }
 
@@ -490,6 +495,7 @@ class StudyViewModel(
               priority = priority,
               userId = currentUserId,
           )
+      val isGuest = currentUserId == LocalPrefsStore.GUEST_UID
       result.onSuccess { examId ->
         val triggerAt = examDateMillis - reminderMinutesBefore * 60_000L
         StudyNotificationHelper.scheduleExamReminder(
@@ -500,11 +506,16 @@ class StudyViewModel(
             triggerAtMillis = triggerAt,
         )
         _actionStatus.value =
-            if (examId.startsWith("exam_")) "Task saved on this device!"
+            if (isGuest) "Task saved on this device (Offline Guest)."
             else "Task saved & synced to cloud!"
       }
       result.onFailure { err ->
-        _actionStatus.value = "Could not save task: ${err.localizedMessage}"
+        if (err is IllegalArgumentException) {
+          _actionStatus.value = "Could not save task: ${err.localizedMessage}"
+        } else {
+          _actionStatus.value =
+              "Task saved offline; will auto-sync when connected (${err.localizedMessage ?: "cloud error"})."
+        }
       }
     }
   }
@@ -619,9 +630,14 @@ class StudyViewModel(
               shareOnLeaderboard = shareOnLeaderboard,
               userId = currentUserId,
           )
+      val isGuest = currentUserId == LocalPrefsStore.GUEST_UID
       _actionStatus.value =
-          if (result.isSuccess) "Profile preferences saved & synced."
-          else "Save failed: ${result.exceptionOrNull()?.localizedMessage}"
+          when {
+            result.isSuccess && isGuest -> "Profile saved on this device (Offline Guest)."
+            result.isSuccess -> "Profile preferences saved & synced."
+            else ->
+                "Saved locally; cloud sync failed: ${result.exceptionOrNull()?.localizedMessage}"
+          }
     }
   }
 
@@ -689,9 +705,14 @@ class StudyViewModel(
               shieldPasswordHash = finalPwHash,
               userId = currentUserId,
           )
+      val isGuest = currentUserId == LocalPrefsStore.GUEST_UID
       _actionStatus.value =
-          if (result.isSuccess) "Security, contact & 2FA settings updated."
-          else "Update failed: ${result.exceptionOrNull()?.localizedMessage}"
+          when {
+            result.isSuccess && isGuest -> "Security & 2FA saved on this device (Offline Guest)."
+            result.isSuccess -> "Security, contact & 2FA settings synced."
+            else ->
+                "Saved locally; cloud sync failed: ${result.exceptionOrNull()?.localizedMessage}"
+          }
     }
   }
 

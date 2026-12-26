@@ -56,6 +56,18 @@ data class LocalSessionState(
     val savedDisplayName: String = "",
 )
 
+data class LegacyLocalData(
+    val sourceKey: String,
+    val profile: UserProfile?,
+    val exams: List<ExamReminder>,
+    val sessions: List<StudySession>,
+    val pii: UserSecurityPii?,
+) {
+  fun hasAnyData(): Boolean {
+    return exams.isNotEmpty() || sessions.isNotEmpty() || LocalPrefsStore.isMeaningfulProfile(profile)
+  }
+}
+
 /**
  * Process-wide state holder kept synchronized with DataStore so AccessibilityService can inspect
  * active block state instantaneously with zero disk I/O latency.
@@ -99,8 +111,7 @@ class LocalPrefsStore(private val context: Context) {
       dataStore.data.map { prefs ->
         val legacyGuest = prefs[KEY_GUEST_MODE] ?: false
         val activeUid =
-            prefs[KEY_ACTIVE_LOCAL_UID]?.takeIf { it.isNotBlank() }
-                ?: if (legacyGuest) GUEST_UID else null
+            if (legacyGuest) GUEST_UID else null
         LocalSessionState(
             activeLocalUid = activeUid,
             isGuestMode = activeUid == GUEST_UID,
@@ -236,85 +247,79 @@ class LocalPrefsStore(private val context: Context) {
     }
   }
 
-  fun localEmailAccountId(email: String): String {
+  /**
+   * Read-only deterministic key used ONLY to recover & migrate pre-existing local data created by
+   * older app versions under local_email_* when the user signs into their real Firebase UID.
+   */
+  fun legacyLocalEmailKey(email: String): String {
     val key = email.trim().lowercase(Locale.US)
     return "local_email_" + SecurityUtils.sha256(key).take(20)
   }
 
-  fun localPhoneAccountId(phone: String): String {
-    val cleanDigits = phone.filter { it.isDigit() }
-    return "local_phone_" + SecurityUtils.sha256(cleanDigits).take(20)
+  private fun migratedCloudKey(firebaseUid: String) =
+      booleanPreferencesKey("migrated_cloud_v2_${safeKey(firebaseUid)}")
+
+  private fun pendingExamIdsKey(userId: String) =
+      stringSetPreferencesKey("pending_sync_exams_${safeKey(userId)}")
+
+  private fun pendingSessionIdsKey(userId: String) =
+      stringSetPreferencesKey("pending_sync_sessions_${safeKey(userId)}")
+
+  suspend fun isCloudMigrationCompleted(firebaseUid: String): Boolean {
+    return dataStore.data.first()[migratedCloudKey(firebaseUid)] ?: false
   }
 
-  suspend fun hasLocalEmailAccount(email: String): Boolean {
-    val emailKey = email.trim().lowercase(Locale.US)
-    val raw = dataStore.data.first()[KEY_LOCAL_ACCOUNTS_JSON].orEmpty()
-    if (raw.isBlank()) return false
-    return try {
-      JSONObject(raw).has(emailKey)
-    } catch (_: Exception) {
-      false
+  suspend fun markCloudMigrationCompleted(firebaseUid: String) {
+    dataStore.edit { prefs -> prefs[migratedCloudKey(firebaseUid)] = true }
+  }
+
+  suspend fun loadPendingSyncExamIds(userId: String): Set<String> {
+    return dataStore.data.first()[pendingExamIdsKey(userId)].orEmpty()
+  }
+
+  suspend fun savePendingSyncExamIds(userId: String, ids: Set<String>) {
+    dataStore.edit { prefs ->
+      if (ids.isEmpty()) prefs.remove(pendingExamIdsKey(userId))
+      else prefs[pendingExamIdsKey(userId)] = ids
+    }
+  }
+
+  suspend fun loadPendingSyncSessionIds(userId: String): Set<String> {
+    return dataStore.data.first()[pendingSessionIdsKey(userId)].orEmpty()
+  }
+
+  suspend fun savePendingSyncSessionIds(userId: String, ids: Set<String>) {
+    dataStore.edit { prefs ->
+      if (ids.isEmpty()) prefs.remove(pendingSessionIdsKey(userId))
+      else prefs[pendingSessionIdsKey(userId)] = ids
     }
   }
 
   /**
-   * Manages isolated password-protected local email accounts when Firebase Email/Password
-   * authentication is disabled or offline. Every unique email gets its own UID and saved data.
+   * Collects any non-empty legacy local data saved under an older fake email key or offline guest
+   * slot so it can be safely merged into the user's real Firebase UID without data loss.
+   * Existing local data is preserved (never deleted) during migration.
    */
-  suspend fun authenticateLocalEmailAccount(
-      email: String,
-      password: String,
-      isCreateAccount: Boolean,
-  ): Result<Pair<String, String>> {
-    val emailKey = email.trim().lowercase(Locale.US)
-    val displayFallback = emailKey.substringBefore('@').ifBlank { "Scholar" }
-    val uid = localEmailAccountId(emailKey)
-    val passwordHash = SecurityUtils.sha256("studyshield_acct_v1:$uid:$password")
+  suspend fun loadLegacyDataForMigration(email: String, excludeUid: String): LegacyLocalData? {
+    val candidates = buildList {
+      val cleanEmail = email.trim().lowercase(Locale.US)
+      if (cleanEmail.isNotBlank()) {
+        add(legacyLocalEmailKey(cleanEmail))
+      }
+      add(GUEST_UID)
+    }.distinct().filterNot { it == excludeUid }
 
-    var outcome: Result<Pair<String, String>> = Result.failure(IllegalStateException("Auth failed"))
-    dataStore.edit { prefs ->
-      val accountsObj =
-          try {
-            val raw = prefs[KEY_LOCAL_ACCOUNTS_JSON].orEmpty()
-            if (raw.isBlank()) JSONObject() else JSONObject(raw)
-          } catch (_: Exception) {
-            JSONObject()
-          }
-
-      if (accountsObj.has(emailKey)) {
-        val existing = accountsObj.optJSONObject(emailKey)
-        if (isCreateAccount) {
-          outcome =
-              Result.failure(
-                  IllegalStateException("This email is already registered. Switch to Sign In.")
-              )
-        } else {
-          val storedHash = existing?.optString("passwordHash").orEmpty()
-          val storedUid = existing?.optString("uid").orEmpty().ifBlank { uid }
-          val storedName = existing?.optString("displayName").orEmpty().ifBlank { displayFallback }
-          if (storedHash == passwordHash) {
-            outcome = Result.success(storedUid to storedName)
-          } else {
-            outcome =
-                Result.failure(
-                    IllegalArgumentException("Wrong password. Please check and try again.")
-                )
-          }
-        }
-      } else {
-        val entry =
-            JSONObject().apply {
-              put("uid", uid)
-              put("email", emailKey)
-              put("passwordHash", passwordHash)
-              put("displayName", displayFallback)
-            }
-        accountsObj.put(emailKey, entry)
-        prefs[KEY_LOCAL_ACCOUNTS_JSON] = accountsObj.toString()
-        outcome = Result.success(uid to displayFallback)
+    for (sourceKey in candidates) {
+      val profile = loadLocalProfile(sourceKey)
+      val exams = loadLocalExams(sourceKey)
+      val sessions = loadLocalSessions(sourceKey)
+      val pii = loadLocalSecurityPii(sourceKey, fallbackEmail = email)
+      val data = LegacyLocalData(sourceKey, profile, exams, sessions, pii)
+      if (data.hasAnyData()) {
+        return data
       }
     }
-    return outcome
+    return null
   }
 
   private fun profileKey(userId: String) = stringPreferencesKey("local_profile_${safeKey(userId)}")
@@ -537,6 +542,16 @@ class LocalPrefsStore(private val context: Context) {
   companion object {
     const val GUEST_UID = "guest_local_scholar"
 
+    fun isMeaningfulProfile(profile: UserProfile?): Boolean {
+      if (profile == null) return false
+      return profile.firstName.isNotBlank() ||
+          profile.totalXp > 0L ||
+          profile.weeklyXp > 0L ||
+          (profile.displayName.isNotBlank() && profile.displayName != "Scholar") ||
+          profile.twoFactorEnabled ||
+          profile.hasShieldPassword
+    }
+
     private val KEY_THEME = stringPreferencesKey("theme_preference")
     private val KEY_SHIELD_ACTIVE = booleanPreferencesKey("shield_active")
     private val KEY_ACTIVE_SUBJECT = stringPreferencesKey("active_subject")
@@ -550,7 +565,6 @@ class LocalPrefsStore(private val context: Context) {
     private val KEY_ACTIVE_LOCAL_UID = stringPreferencesKey("active_local_uid")
     private val KEY_SAVED_SESSION_EMAIL = stringPreferencesKey("saved_session_email")
     private val KEY_SAVED_SESSION_NAME = stringPreferencesKey("saved_session_name")
-    private val KEY_LOCAL_ACCOUNTS_JSON = stringPreferencesKey("local_email_accounts_json")
     private val KEY_LOCAL_PROFILE_JSON = stringPreferencesKey("local_profile_json")
     private val KEY_LOCAL_EXAMS_JSON = stringPreferencesKey("local_exams_json")
   }
